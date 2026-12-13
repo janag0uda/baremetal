@@ -27,6 +27,8 @@ static void print_usage(const char* prog) {
         "  --max-seq <n>       Alias for --ctx\n"
         "  --quiet             Suppress token output during CLI runs\n"
         "  --warm / --no-warm  Force or skip initial weight page warm-up\n"
+        "  --prefill-bound-ms <n> Cap prefill command buffer duration in ms (default: 2000, 0 = unbounded)\n"
+        "  --keep-alive <sec>  MTLResidencySet keep-alive timeout in seconds (default: 120 --serve, 0 CLI)\n"
         "  --kernel-dir <dir>  Override Metal shader directory\n"
         "  --bench             Run standardized benchmark suite (oracles + 256-tok chat + ~1371-tok prefill)\n"
         "  --profile           Run per-component GPU breakdown on single-token decode\n"
@@ -127,6 +129,7 @@ int main(int argc, char** argv) {
     int bench_runs = 1;
     bool ctx_set = false;
     bool warm_set = false;
+    bool keep_alive_set = false;
     bool dflash_disabled = false;
     bool raw_mode = false;
     bool chat_mode = false;
@@ -163,6 +166,8 @@ int main(int argc, char** argv) {
         else if (!strcmp(a, "--no-engram")) lopts.disable_engram = true;
         else if (!strcmp(a, "--warm")) { lopts.warm_pages = true; warm_set = true; }
         else if (!strcmp(a, "--no-warm")) { lopts.warm_pages = false; warm_set = true; }
+        else if (!strcmp(a, "--prefill-bound-ms") && i + 1 < argc) lopts.prefill_bound_ms = atoi(argv[++i]);
+        else if (!strcmp(a, "--keep-alive") && i + 1 < argc) { lopts.keep_alive_sec = atof(argv[++i]); keep_alive_set = true; }
         else if (!strcmp(a, "--quiet")) quiet = true;
         else if (!strcmp(a, "--help") || !strcmp(a, "-h")) { print_usage(argv[0]); return 0; }
         else {
@@ -188,6 +193,9 @@ int main(int argc, char** argv) {
     }
     if (!warm_set) {
         lopts.warm_pages = (serve || arch == baremetal::ModelArch::Qwen4Moe);
+    }
+    if (!keep_alive_set) {
+        lopts.keep_alive_sec = serve ? 120.0 : 0.0;
     }
 
     if (serve) {

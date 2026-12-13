@@ -15,6 +15,7 @@ SRCS := src/main.mm \
 HDRS := src/core/types.hpp \
         src/core/json.hpp \
         src/core/tokenizer.hpp \
+        src/core/residency.hpp \
         src/core/engine.hpp \
         src/core/http_server.hpp \
         src/models/qwen4/weights.hpp \
@@ -36,7 +37,11 @@ $(TEST_BIN): src/tests/test_kernels.mm src/models/qwen4/kernels.metal src/models
 test: $(TEST_BIN)
 	./$(TEST_BIN)
 
+app:
+	./macos/build_menu_app.sh
+
 clean:
 	rm -f $(TARGET) $(TEST_BIN)
+	rm -rf BaremetalMenu.app
 
-.PHONY: all test clean
+.PHONY: all test app clean

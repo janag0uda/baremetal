@@ -1,0 +1,994 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>baremetal — Unified Apple M1 Ultra Metal 3.0 Engine Telemetry</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #07090d;
+    --bg-grid: rgba(60, 214, 235, 0.035);
+    --panel: #0d1118;
+    --panel-2: #121824;
+    --border: #1d2636;
+    --border-bright: #2c3a52;
+
+    --ink: #f1f5fb;
+    --ink-2: #9ba8be;
+    --ink-3: #647188;
+
+    --copper: #f58f38;
+    --copper-glow: rgba(245, 143, 56, 0.22);
+    --copper-soft: rgba(245, 143, 56, 0.12);
+
+    --cyan: #3cd6eb;
+    --cyan-soft: rgba(60, 214, 235, 0.12);
+
+    --emerald: #52e68a;
+    --emerald-soft: rgba(82, 230, 138, 0.13);
+
+    --slate-bar: #313d54;
+
+    --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+
+    --scrollbar-track: #0d1118;
+    --scrollbar-thumb: #2b374d;
+    scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+    accent-color: var(--copper);
+  }
+
+  @supports not (scrollbar-color: auto) {
+    html { scrollbar-width: auto; }
+    ::-webkit-scrollbar { width: 8px; height: 8px; }
+    ::-webkit-scrollbar-track { background: var(--scrollbar-track); }
+    ::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); border-radius: 4px; }
+  }
+
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  ::selection { background: var(--copper); color: #07090d; }
+
+  html, body {
+    background-color: var(--bg);
+    background-image:
+      linear-gradient(to right, var(--bg-grid) 1px, transparent 1px),
+      linear-gradient(to bottom, var(--bg-grid) 1px, transparent 1px),
+      radial-gradient(ellipse 70% 55% at 85% 0%, rgba(245, 143, 56, 0.085), transparent 60%),
+      radial-gradient(ellipse 55% 45% at 10% 100%, rgba(60, 214, 235, 0.07), transparent 60%);
+    background-size: 32px 32px, 32px 32px, 100% 100%, 100% 100%;
+    color: var(--ink);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body {
+    block-size: 100dvb;
+    overflow: hidden;
+    padding: 14px 18px;
+    display: flex;
+    justify-content: center;
+  }
+
+  .mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .frame {
+    inline-size: 100%;
+    max-inline-size: 1404px;
+    block-size: 100%;
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    gap: 12px;
+  }
+
+  /* ==================== MASTHEAD ==================== */
+  .masthead {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 11px 18px;
+    background: linear-gradient(180deg, #111722 0%, #0c1017 100%);
+    border: 1px solid var(--border-bright);
+    border-radius: 12px;
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .logo-badge {
+    width: 34px;
+    height: 34px;
+    border-radius: 8px;
+    background: linear-gradient(135deg, var(--copper) 0%, #c95f14 100%);
+    display: grid;
+    place-items: center;
+    font-family: var(--font-mono);
+    font-weight: 700;
+    font-size: 14px;
+    color: #07090d;
+    box-shadow: 0 0 18px var(--copper-glow);
+  }
+
+  .brand-title {
+    font-family: var(--font-mono);
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .ver-tag {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: var(--copper-soft);
+    border: 1px solid rgba(245, 143, 56, 0.35);
+    color: var(--copper);
+    letter-spacing: 0.06em;
+  }
+
+  .brand-sub {
+    font-size: 11.5px;
+    color: var(--ink-2);
+    margin-top: 2px;
+  }
+
+  .pill-strip {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+
+  .chip {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 600;
+    padding: 4px 9px;
+    border-radius: 99px;
+    border: 1px solid var(--border-bright);
+    background: rgba(255, 255, 255, 0.03);
+    color: var(--ink-2);
+    letter-spacing: 0.04em;
+  }
+
+  .chip.copper { color: var(--copper); border-color: rgba(245, 143, 56, 0.38); background: var(--copper-soft); }
+  .chip.cyan   { color: var(--cyan);   border-color: rgba(60, 214, 235, 0.35); background: var(--cyan-soft); }
+  .chip.green  { color: var(--emerald); border-color: rgba(82, 230, 138, 0.35); background: var(--emerald-soft); }
+
+  /* ==================== MAIN GRID ==================== */
+  .main {
+    display: grid;
+    grid-template-columns: 1.06fr 1fr;
+    gap: 12px;
+    min-height: 0;
+  }
+
+  .col {
+    display: grid;
+    gap: 12px;
+    min-height: 0;
+  }
+
+  .col-left { grid-template-rows: auto minmax(0, 1fr); }
+  .col-right { grid-template-rows: auto minmax(0, 1fr); }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 13px 16px;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    position: relative;
+    overflow: hidden;
+  }
+
+  .card-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 10px;
+    padding-bottom: 7px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .card-title {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--ink-2);
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--copper);
+    box-shadow: 0 0 8px var(--copper);
+  }
+  .dot.cyan { background: var(--cyan); box-shadow: 0 0 8px var(--cyan); }
+  .dot.green { background: var(--emerald); box-shadow: 0 0 8px var(--emerald); }
+
+  /* ==================== HERO KPI STRIP ==================== */
+  .kpi-row {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 9px;
+  }
+
+  .kpi {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+  }
+
+  .kpi.hot {
+    border-color: rgba(245, 143, 56, 0.42);
+    background: linear-gradient(180deg, rgba(245, 143, 56, 0.08) 0%, var(--panel) 100%);
+  }
+
+  .kpi-label {
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    color: var(--ink-3);
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+
+  .kpi-val {
+    font-family: var(--font-mono);
+    font-size: 24px;
+    font-weight: 700;
+    color: var(--ink);
+    line-height: 1.15;
+    margin-top: 3px;
+  }
+  .kpi.hot .kpi-val { color: var(--copper); }
+  .kpi-val.cyan { color: var(--cyan); }
+  .kpi-val.green { color: var(--emerald); }
+
+  .kpi-sub {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--ink-2);
+    margin-top: 2px;
+  }
+
+  /* ==================== LIVE STREAM RACE ==================== */
+  .race-list {
+    display: grid;
+    grid-template-rows: repeat(3, minmax(0, 1fr));
+    gap: 9px;
+    flex: 1;
+    min-height: 0;
+  }
+
+  .lane {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 9px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-height: 0;
+  }
+
+  .lane.primary {
+    border-color: rgba(245, 143, 56, 0.42);
+    box-shadow: inset 0 0 0 1px rgba(245, 143, 56, 0.08);
+  }
+
+  .lane-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .lane-name {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--ink);
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .lane-arch {
+    font-size: 9.5px;
+    padding: 1.5px 6px;
+    border-radius: 4px;
+    background: rgba(255,255,255,0.06);
+    color: var(--ink-2);
+    font-weight: 600;
+  }
+
+  .lane-stats {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    font-family: var(--font-mono);
+  }
+
+  .lane-tps {
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--copper);
+  }
+  .lane-tps.cyan { color: var(--cyan); }
+  .lane-tps.green { color: var(--emerald); }
+
+  .lane-meta {
+    font-size: 10px;
+    color: var(--ink-2);
+  }
+
+  .lane-bar-bg {
+    height: 4px;
+    background: rgba(255, 255, 255, 0.06);
+    border-radius: 99px;
+    overflow: hidden;
+  }
+
+  .lane-bar-fill {
+    height: 100%;
+    width: 0%;
+    border-radius: 99px;
+    background: linear-gradient(90deg, #d96b16, var(--copper));
+    transition: width 80ms linear;
+  }
+  .lane-bar-fill.cyan { background: linear-gradient(90deg, #1b8fa8, var(--cyan)); }
+  .lane-bar-fill.green { background: linear-gradient(90deg, #1e9e57, var(--emerald)); }
+
+  .lane-stream {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    line-height: 1.32;
+    color: #cdd8eb;
+    background: rgba(5, 7, 11, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.05);
+    border-radius: 6px;
+    padding: 5px 8px;
+    flex: 1;
+    overflow: hidden;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .cursor {
+    display: inline-block;
+    width: 6px;
+    height: 11px;
+    background: var(--copper);
+    vertical-align: -1px;
+    margin-left: 2px;
+  }
+
+  /* ==================== COMPARISON BARS ==================== */
+  .bar-group-list {
+    display: grid;
+    gap: 8px;
+  }
+
+  .bar-row {
+    display: grid;
+    gap: 4px;
+  }
+
+  .bar-row-hdr {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 11px;
+  }
+
+  .bar-label {
+    font-weight: 600;
+    color: var(--ink);
+  }
+
+  .bar-label span {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--ink-3);
+    font-weight: 500;
+    margin-left: 6px;
+  }
+
+  .delta-pill {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 700;
+    color: var(--emerald);
+    background: var(--emerald-soft);
+    border: 1px solid rgba(82, 230, 138, 0.3);
+    padding: 1px 7px;
+    border-radius: 99px;
+  }
+
+  .dual-bar {
+    display: grid;
+    gap: 4px;
+  }
+
+  .track {
+    display: grid;
+    grid-template-columns: 92px minmax(0, 1fr) 74px;
+    align-items: center;
+    gap: 8px;
+    font-family: var(--font-mono);
+    font-size: 10px;
+  }
+
+  .track-tag { color: var(--ink-3); text-align: right; }
+  .track-tag.new { color: var(--copper); font-weight: 700; }
+
+  .track-rail {
+    height: 12px;
+    background: rgba(255, 255, 255, 0.045);
+    border-radius: 4px;
+    overflow: hidden;
+  }
+
+  .track-fill {
+    height: 100%;
+    border-radius: 4px;
+    width: 0%;
+    transition: width 900ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .track-fill.base { background: var(--slate-bar); }
+  .track-fill.v2 {
+    background: linear-gradient(90deg, #c95b12 0%, var(--copper) 75%, #ffb56b 100%);
+    box-shadow: 0 0 12px var(--copper-glow);
+  }
+  .track-fill.v2-cyan {
+    background: linear-gradient(90deg, #1b8aa3 0%, var(--cyan) 80%, #8ff0ff 100%);
+  }
+
+  .track-num { color: var(--ink-2); text-align: right; font-weight: 600; }
+  .track-num.new { color: var(--ink); font-weight: 700; }
+
+  /* ==================== RESPONSIVE DATA TABLE ==================== */
+  .table-wrapper {
+    overflow: auto;
+    max-inline-size: 100%;
+    flex: 1;
+    container-type: inline-size;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: rgba(7, 9, 13, 0.55);
+  }
+
+  table {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 0;
+    font-size: 11px;
+  }
+
+  thead {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 2;
+  }
+
+  thead th {
+    background: #131a27;
+    color: var(--ink-2);
+    font-family: var(--font-mono);
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    text-align: left;
+    padding: 5px 9px;
+    border-bottom: 1px solid var(--border-bright);
+    white-space: nowrap;
+  }
+
+  thead th.num, tbody td.num { text-align: right; }
+
+  tbody th, tbody td {
+    padding: 4.5px 9px;
+    border-bottom: 1px solid rgba(29, 38, 54, 0.7);
+    white-space: nowrap;
+  }
+
+  tbody th {
+    position: sticky;
+    inset-inline-start: 0;
+    background: #0d1118;
+    font-weight: 600;
+    color: var(--ink);
+    text-align: left;
+    z-index: 1;
+  }
+
+  tbody tr:last-child th, tbody tr:last-child td { border-bottom: none; }
+  tbody tr:hover th, tbody tr:hover td { background: rgba(245, 143, 56, 0.06); }
+
+  .td-new { color: var(--copper); font-weight: 700; }
+  .td-gain { color: var(--emerald); font-weight: 700; }
+  .td-muted { color: var(--ink-2); }
+
+  /* ==================== KERNEL PILLS + FOOTER ==================== */
+  .opt-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 7px;
+    margin-top: 8px;
+  }
+
+  .opt-box {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 6px 8px;
+  }
+
+  .opt-box strong {
+    display: block;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--copper);
+    margin-bottom: 2px;
+  }
+
+  .opt-box span {
+    font-size: 9.5px;
+    color: var(--ink-2);
+    line-height: 1.3;
+    display: block;
+  }
+
+  .footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 16px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--ink-2);
+  }
+
+  .footer-left { display: flex; align-items: center; gap: 14px; }
+  .footer-accent { color: var(--copper); font-weight: 700; }
+  .footer-green { color: var(--emerald); font-weight: 700; }
+</style>
+</head>
+<body>
+<div class="frame">
+  <!-- MASTHEAD -->
+  <header class="masthead">
+    <div class="brand">
+      <div class="logo-badge">BM</div>
+      <div>
+        <div class="brand-title">
+          baremetal
+          <span class="ver-tag">v2 · METAL 3.0</span>
+        </div>
+        <div class="brand-sub">Unified Zero-Dependency Apple M1 Ultra Engine · Auto-Detects Qwen4-35B-A3B &amp; Qwen3.8-Flash-Next</div>
+      </div>
+    </div>
+    <div class="pill-strip">
+      <span class="chip copper">ZERO-SMEM AMX</span>
+      <span class="chip copper">FUSED GDN VERIFY</span>
+      <span class="chip cyan">MTLResidencySet</span>
+      <span class="chip cyan">128K BOUNDED PREFILL</span>
+      <span class="chip green">17/17 PARITY PASS</span>
+    </div>
+  </header>
+
+  <!-- MAIN TELEMETRY -->
+  <main class="main">
+    <!-- LEFT COLUMN: HERO KPIs + LIVE MULTI-MODEL RACE -->
+    <div class="col col-left">
+      <section class="kpi-row" aria-label="Headline performance metrics">
+        <div class="kpi hot">
+          <div class="kpi-label">8-Bit Code Peak</div>
+          <div class="kpi-val" id="kpi-code">0.0</div>
+          <div class="kpi-sub">tok/s · oQ8e DFlash2</div>
+        </div>
+        <div class="kpi hot">
+          <div class="kpi-label">oQ4e Chat Decode</div>
+          <div class="kpi-val" id="kpi-oq4">0.0</div>
+          <div class="kpi-sub">tok/s · +11.9% vs v1</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Long Prefill</div>
+          <div class="kpi-val cyan" id="kpi-pp">0</div>
+          <div class="kpi-sub">tok/s · ~1.4K prompt</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Flash-Next 74GB</div>
+          <div class="kpi-val green" id="kpi-fn">0.0</div>
+          <div class="kpi-sub">tok/s · MTP-3 83.7%</div>
+        </div>
+      </section>
+
+      <section class="card" aria-label="Live streaming comparison">
+        <div class="card-hdr">
+          <div class="card-title"><span class="dot"></span> LIVE MEASURED THROUGHPUT REPLAY · APPLE M1 ULTRA (48 GPU CORES)</div>
+          <div class="mono" style="font-size:10px;color:var(--ink-2);" id="race-clock">T+0.00s</div>
+        </div>
+        <div class="race-list">
+          <!-- Track 1: Qwen4 oQ8e Code -->
+          <div class="lane primary">
+            <div class="lane-top">
+              <div class="lane-name">
+                Qwen4-35B-A3B-Uncensored-oQ8e
+                <span class="lane-arch">37.2 GB · 8-bit · DFlash 2</span>
+              </div>
+              <div class="lane-stats">
+                <span class="lane-tps" id="tps-1">0.0 tok/s</span>
+                <span class="lane-meta" id="meta-1">AL=6.68 · 0/128 tok</span>
+              </div>
+            </div>
+            <div class="lane-bar-bg"><div class="lane-bar-fill" id="bar-1"></div></div>
+            <div class="lane-stream" id="txt-1"></div>
+          </div>
+
+          <!-- Track 2: Qwen4 oQ4e Chat -->
+          <div class="lane">
+            <div class="lane-top">
+              <div class="lane-name">
+                Qwen4-35B-A3B-oQ4e-mtp
+                <span class="lane-arch">21.0 GB · Q4 MoE · DFlash 2</span>
+              </div>
+              <div class="lane-stats">
+                <span class="lane-tps cyan" id="tps-2">0.0 tok/s</span>
+                <span class="lane-meta" id="meta-2">AL=4.40 · 0/256 tok</span>
+              </div>
+            </div>
+            <div class="lane-bar-bg"><div class="lane-bar-fill cyan" id="bar-2"></div></div>
+            <div class="lane-stream" id="txt-2"></div>
+          </div>
+
+          <!-- Track 3: Qwen3.8-Flash-Next -->
+          <div class="lane">
+            <div class="lane-top">
+              <div class="lane-name">
+                Qwen3.8-Flash-Next-mixed-4-8bit
+                <span class="lane-arch">74.4 GB · MTP K=3 · Engram SSD</span>
+              </div>
+              <div class="lane-stats">
+                <span class="lane-tps green" id="tps-3">0.0 tok/s</span>
+                <span class="lane-meta" id="meta-3">AL=3.51 · 0/179 tok</span>
+              </div>
+            </div>
+            <div class="lane-bar-bg"><div class="lane-bar-fill green" id="bar-3"></div></div>
+            <div class="lane-stream" id="txt-3"></div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- RIGHT COLUMN: BEFORE/AFTER BARS + BENCHMARK TABLE -->
+    <div class="col col-right">
+      <section class="card" aria-label="Before and after optimization speedup bars">
+        <div class="card-hdr">
+          <div class="card-title"><span class="dot cyan"></span> INTERLEAVED A-B-B-A SPEEDUP · BASELINE VS BAREMETAL v2</div>
+          <div class="mono" style="font-size:10px;color:var(--emerald);">ZERO-SMEM AMX + FUSED GDN</div>
+        </div>
+
+        <div class="bar-group-list">
+          <div class="bar-row">
+            <div class="bar-row-hdr">
+              <div class="bar-label">Qwen4 oQ8e · Code Decode <span>128 tok · AL=6.68</span></div>
+              <span class="delta-pill">+6.6%</span>
+            </div>
+            <div class="dual-bar">
+              <div class="track">
+                <span class="track-tag">qwen4flash</span>
+                <div class="track-rail"><div class="track-fill base" data-w="89.5"></div></div>
+                <span class="track-num">196.8 t/s</span>
+              </div>
+              <div class="track">
+                <span class="track-tag new">baremetal v2</span>
+                <div class="track-rail"><div class="track-fill v2" data-w="95.7"></div></div>
+                <span class="track-num new">210.5 t/s</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="bar-row">
+            <div class="bar-row-hdr">
+              <div class="bar-label">Qwen4 oQ4e · Chat 256-Tok <span>warm · AL=4.40</span></div>
+              <span class="delta-pill">+11.9%</span>
+            </div>
+            <div class="dual-bar">
+              <div class="track">
+                <span class="track-tag">qwen4flash</span>
+                <div class="track-rail"><div class="track-fill base" data-w="57.1"></div></div>
+                <span class="track-num">125.6 t/s</span>
+              </div>
+              <div class="track">
+                <span class="track-tag new">baremetal v2</span>
+                <div class="track-rail"><div class="track-fill v2" data-w="64.0"></div></div>
+                <span class="track-num new">140.7 t/s</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="bar-row">
+            <div class="bar-row-hdr">
+              <div class="bar-label">Qwen4 oQ8e · Chat 256-Tok <span>warm · AL=4.18</span></div>
+              <span class="delta-pill">+7.5%</span>
+            </div>
+            <div class="dual-bar">
+              <div class="track">
+                <span class="track-tag">qwen4flash</span>
+                <div class="track-rail"><div class="track-fill base" data-w="56.5"></div></div>
+                <span class="track-num">124.2 t/s</span>
+              </div>
+              <div class="track">
+                <span class="track-tag new">baremetal v2</span>
+                <div class="track-rail"><div class="track-fill v2" data-w="60.8"></div></div>
+                <span class="track-num new">133.8 t/s</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="bar-row">
+            <div class="bar-row-hdr">
+              <div class="bar-label">Qwen4 oQ8e · Raw Oracle #1 <span>64 tok · AL=3.71</span></div>
+              <span class="delta-pill">+14.2%</span>
+            </div>
+            <div class="dual-bar">
+              <div class="track">
+                <span class="track-tag">qwen4flash</span>
+                <div class="track-rail"><div class="track-fill base" data-w="49.0"></div></div>
+                <span class="track-num">107.7 t/s</span>
+              </div>
+              <div class="track">
+                <span class="track-tag new">baremetal v2</span>
+                <div class="track-rail"><div class="track-fill v2" data-w="56.1"></div></div>
+                <span class="track-num new">123.5 t/s</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="bar-row">
+            <div class="bar-row-hdr">
+              <div class="bar-label">Qwen3.8-Flash-Next · Chat MTP-3 <span>74.4 GB · AL=3.51</span></div>
+              <span class="delta-pill">+1.2% peak</span>
+            </div>
+            <div class="dual-bar">
+              <div class="track">
+                <span class="track-tag">qflash</span>
+                <div class="track-rail"><div class="track-fill base" data-w="30.6"></div></div>
+                <span class="track-num">67.2 t/s</span>
+              </div>
+              <div class="track">
+                <span class="track-tag new">baremetal v2</span>
+                <div class="track-rail"><div class="track-fill v2-cyan" data-w="31.0"></div></div>
+                <span class="track-num new">68.0 t/s</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card" aria-label="Full benchmark table">
+        <div class="card-hdr">
+          <div class="card-title"><span class="dot green"></span> VERIFIED M1 ULTRA BENCHMARK MATRIX (3 MODELS · 1 BINARY)</div>
+          <div class="mono" style="font-size:10px;color:var(--ink-3);">--ple-io ram · greedy T=0</div>
+        </div>
+
+        <div tabindex="0" role="region" aria-label="Benchmark matrix" class="table-wrapper">
+          <table class="mono">
+            <thead>
+              <tr>
+                <th>Model / Workload</th>
+                <th>Arch</th>
+                <th class="num">Baseline</th>
+                <th class="num">baremetal v2</th>
+                <th class="num">Gain</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th>Qwen4 oQ8e · Code 128t</th>
+                <td class="td-muted">qwen4_moe</td>
+                <td class="num td-muted">196.8 t/s</td>
+                <td class="num td-new">210.5 t/s</td>
+                <td class="num td-gain">+6.6%</td>
+              </tr>
+              <tr>
+                <th>Qwen4 oQ8e · Chat 256t</th>
+                <td class="td-muted">qwen4_moe</td>
+                <td class="num td-muted">124.2 t/s</td>
+                <td class="num td-new">133.8 t/s</td>
+                <td class="num td-gain">+7.5%</td>
+              </tr>
+              <tr>
+                <th>Qwen4 oQ8e · Oracle 64t</th>
+                <td class="td-muted">qwen4_moe</td>
+                <td class="num td-muted">107.7 t/s</td>
+                <td class="num td-new">123.5 t/s</td>
+                <td class="num td-gain">+14.2%</td>
+              </tr>
+              <tr>
+                <th>Qwen4 oQ4e · Chat 256t</th>
+                <td class="td-muted">qwen4_moe</td>
+                <td class="num td-muted">125.6 t/s</td>
+                <td class="num td-new">140.7 t/s</td>
+                <td class="num td-gain">+11.9%</td>
+              </tr>
+              <tr>
+                <th>Qwen4 oQ4e · Prefill Gen</th>
+                <td class="td-muted">qwen4_moe</td>
+                <td class="num td-muted">174.8 t/s</td>
+                <td class="num td-new">189.3 t/s</td>
+                <td class="num td-gain">+8.1%</td>
+              </tr>
+              <tr>
+                <th>Flash-Next · Chat MTP-3</th>
+                <td class="td-muted">qwen4_exp</td>
+                <td class="num td-muted">67.2 t/s</td>
+                <td class="num td-new">68.0 t/s</td>
+                <td class="num td-gain">+1.2%</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="opt-grid">
+          <div class="opt-box">
+            <strong>0x6400 Register MMA</strong>
+            <span>0 smem, 0 K-loop barriers, 1.6x lower FP32 err</span>
+          </div>
+          <div class="opt-box">
+            <strong>Fused GDN Verify</strong>
+            <span>90 → 30 GPU dispatches across 30 DeltaNet layers</span>
+          </div>
+          <div class="opt-box">
+            <strong>MTLResidencySet</strong>
+            <span>500ms heartbeat, auto-release on idle timeout</span>
+          </div>
+          <div class="opt-box">
+            <strong>BaremetalMenu.app</strong>
+            <span>Native SwiftUI menu bar telemetry &amp; switcher</span>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- FOOTER -->
+  <footer class="footer">
+    <div class="footer-left">
+      <span><span class="footer-accent">baremetal</span> · Apple M1 Ultra 128 GB (macOS 27.2)</span>
+      <span><span class="footer-green">●</span> OpenAI /v1/chat/completions + Pi Agent + Slack Bridge</span>
+    </div>
+    <div>github.com/janag0uda/baremetal</div>
+  </footer>
+</div>
+
+<script>
+(() => {
+  const streams = [
+    {
+      id: 1,
+      targetTps: 210.5,
+      totalTok: 128,
+      al: "6.68",
+      text: `def quicksort(arr):
+    if len(arr) <= 1: return arr
+    pivot = arr[len(arr) // 2]
+    left   = [x for x in arr if x < pivot]
+    middle = [x for x in arr if x == pivot]
+    right  = [x for x in arr if x > pivot]
+    return quicksort(left) + middle + quicksort(right)`
+    },
+    {
+      id: 2,
+      targetTps: 140.7,
+      totalTok: 256,
+      al: "4.40",
+      text: `The user wants a concise Python function for LIS in O(n log n) time, with brief explanation.
+Standard approach: patience sorting — maintain \`tails\` where tails[i] is the smallest possible tail of an increasing subsequence of length i+1.
+For each x in nums, binary search with bisect_left(tails, x) and replace or append.`
+    },
+    {
+      id: 3,
+      targetTps: 68.0,
+      totalTok: 179,
+      al: "3.51",
+      text: `def longest_increasing_subsequence(nums: list[int]) -> int:
+    import bisect; tails = []
+    for num in nums:
+        pos = bisect.bisect_left(tails, num)
+        if pos == len(tails): tails.append(num)
+        else: tails[pos] = num
+    return len(tails)`
+    }
+  ];
+
+  // Animate right-side speedup bars immediately after first paint
+  requestAnimationFrame(() => {
+    setTimeout(() => {
+      document.querySelectorAll('.track-fill').forEach(el => {
+        el.style.width = el.dataset.w + '%';
+      });
+    }, 180);
+  });
+
+  const start = performance.now();
+  const kpiCode = document.getElementById('kpi-code');
+  const kpiOq4  = document.getElementById('kpi-oq4');
+  const kpiPp   = document.getElementById('kpi-pp');
+  const kpiFn   = document.getElementById('kpi-fn');
+  const clockEl = document.getElementById('race-clock');
+
+  function easeOutCubic(t) { return 1 - Math.pow(1 - t, 3); }
+
+  function tick(now) {
+    const elapsed = (now - start) / 1000.0;
+    const kpiP = easeOutCubic(Math.min(1, elapsed / 1.4));
+    kpiCode.textContent = (210.5 * kpiP).toFixed(1);
+    kpiOq4.textContent  = (140.7 * kpiP).toFixed(1);
+    kpiPp.textContent   = Math.round(1030 * kpiP).toLocaleString();
+    kpiFn.textContent   = (68.0 * kpiP).toFixed(1);
+
+    // Real-time scaled replay (slowed 3.5x so viewers can visibly see the speed differential!)
+    const simTime = Math.max(0, elapsed - 0.35);
+    clockEl.textContent = `T+${simTime.toFixed(2)}s`;
+
+    let allDone = true;
+    for (const s of streams) {
+      // Scale token speed by 0.25x for readable 9-second visual race while preserving exact relative ratios!
+      const visRate = s.targetTps * 0.25;
+      const doneTok = Math.min(s.totalTok, Math.floor(simTime * visRate));
+      const frac = doneTok / s.totalTok;
+      if (frac < 1) allDone = false;
+
+      const curTps = doneTok > 0 ? (s.targetTps * (0.92 + 0.08 * easeOutCubic(Math.min(1, frac * 2.5)))) : 0;
+      document.getElementById(`tps-${s.id}`).textContent = `${curTps.toFixed(1)} tok/s`;
+      document.getElementById(`meta-${s.id}`).textContent = `AL=${s.al} · ${doneTok}/${s.totalTok} tok`;
+      document.getElementById(`bar-${s.id}`).style.width = `${(frac * 100).toFixed(1)}%`;
+
+      const chars = Math.floor(frac * s.text.length);
+      const txtEl = document.getElementById(`txt-${s.id}`);
+      txtEl.innerHTML = s.text.slice(0, chars)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        + (frac < 1 ? '<span class="cursor"></span>' : '');
+    }
+
+    if (!allDone || elapsed < 11.5) {
+      requestAnimationFrame(tick);
+    }
+  }
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>

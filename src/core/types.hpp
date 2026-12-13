@@ -77,6 +77,8 @@ struct LoadOptions {
     std::string dflash_dir;   // Qwen4 DFlash 2 drafter dir (empty = disabled)
     int mtp_k = 3;            // Flash-Next MTP draft depth (0 = disabled)
     bool disable_engram = false; // Flash-Next Engram table toggle
+    int prefill_bound_ms = 2000; // Bounded prefill command buffer guard (0 = unbounded)
+    double keep_alive_sec = 120.0; // MTLResidencySet keep-alive timeout (0 = disabled)
 };
 
 struct EngineInfo {
@@ -90,6 +92,8 @@ struct EngineInfo {
     int32_t eos_token_id = 248044;
     int32_t im_end_token_id = 248046;
     uint64_t core_weight_bytes = 0;
+    uint64_t residency_bytes = 0;
+    bool residency_active = false;
 };
 
 } // namespace baremetal

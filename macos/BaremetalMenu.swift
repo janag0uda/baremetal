@@ -1,0 +1,784 @@
+import AppKit
+import Darwin
+import Foundation
+import SwiftUI
+
+// MARK: - Data Models
+
+struct HealthMetrics: Codable, Equatable {
+    var prefill_tok_s: Double?
+    var decode_tok_s: Double?
+    var avg_tok_round: Double?
+}
+
+struct HealthResponse: Codable, Equatable {
+    var status: String
+    var stage: String?
+    var busy: Bool?
+    var engine: String?
+    var arch: String?
+    var arch_label: String?
+    var spec_mode: String?
+    var model: String?
+    var model_path: String?
+    var core_gb: Double?
+    var max_ctx: Int?
+    var residency_active: Bool?
+    var residency_gb: Double?
+    var prefill_bound_ms: Int?
+    var load_ms: Double?
+    var warm_ms: Double?
+    var aux_hits: UInt64?
+    var aux_misses: UInt64?
+    // Back-compat with standalone qwen4flash /health
+    var ple_hits: UInt64?
+    var ple_misses: UInt64?
+    var last_metrics: HealthMetrics?
+}
+
+struct DiscoveredModel: Identifiable, Hashable {
+    let id: String // full path
+    let name: String
+    let arch: String // "qwen4_moe" or "qwen4_exp"
+    let archLabel: String
+    let sizeGB: Double
+}
+
+struct MemoryStats: Equatable {
+    var totalGB: Double = 0
+    var activeGB: Double = 0
+    var wiredGB: Double = 0
+    var compressedGB: Double = 0
+    var usedGB: Double { activeGB + wiredGB + compressedGB }
+    var usedFraction: Double { totalGB > 0 ? min(1.0, usedGB / totalGB) : 0 }
+}
+
+// MARK: - System Memory Helper
+
+func readUnifiedMemory() -> MemoryStats {
+    var stats = MemoryStats()
+    stats.totalGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0
+    var vmStat = vm_statistics64()
+    var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
+    let hostPort = mach_host_self()
+    let kr = withUnsafeMutablePointer(to: &vmStat) {
+        $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+            host_statistics64(hostPort, HOST_VM_INFO64, $0, &count)
+        }
+    }
+    if kr == KERN_SUCCESS {
+        let pageSize = Double(vm_kernel_page_size)
+        let toGB = pageSize / 1_073_741_824.0
+        stats.activeGB = Double(vmStat.active_count) * toGB
+        stats.wiredGB = Double(vmStat.wire_count) * toGB
+        stats.compressedGB = Double(vmStat.compressor_page_count) * toGB
+    }
+    return stats
+}
+
+// MARK: - ViewModel
+
+@MainActor
+final class BaremetalViewModel: ObservableObject {
+    @Published var health: HealthResponse? = nil
+    @Published var isOnline: Bool = false
+    @Published var memory: MemoryStats = readUnifiedMemory()
+    @Published var decodeHistory: [Double] = []
+    @Published var models: [DiscoveredModel] = []
+    @Published var selectedModelPath: String = ""
+
+    // Server settings
+    @Published var port: Int = 8081
+    @Published var maxCtx: Int = 131072
+    @Published var pleRam: Bool = true
+    @Published var kvInt8: Bool = false
+    @Published var mtpK: Int = 3
+
+    // Quick test prompt
+    @Published var quickPrompt: String = ""
+    @Published var quickReply: String = ""
+    @Published var quickBusy: Bool = false
+    @Published var copiedURL: Bool = false
+    @Published var statusNote: String = ""
+
+    private var timer: Timer?
+    private var managedProcess: Process?
+    private var lastRecordedDecode: Double = 0
+
+    static var projectRoot: String {
+        if let env = ProcessInfo.processInfo.environment["BAREMETAL_ROOT"], !env.isEmpty {
+            return env
+        }
+        let bundleDir = Bundle.main.bundleURL.deletingLastPathComponent().path
+        if FileManager.default.fileExists(atPath: "\(bundleDir)/baremetal") {
+            return bundleDir
+        }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return "\(home)/projects/baremetal"
+    }
+
+    var binaryPath: String { "\(Self.projectRoot)/baremetal" }
+    var showcasePath: String { "\(Self.projectRoot)/showcase.html" }
+    var logPath: String { "/tmp/baremetal-menu-server.log" }
+    var baseURL: String { "http://127.0.0.1:\(port)" }
+
+    init() {
+        scanModels()
+        startPolling()
+    }
+
+    func startPolling() {
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                await self?.pollOnce()
+            }
+        }
+        Task { await pollOnce() }
+    }
+
+    func pollOnce() async {
+        memory = readUnifiedMemory()
+        guard let url = URL(string: "\(baseURL)/health") else { return }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 1.2
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+                let decoded = try JSONDecoder().decode(HealthResponse.self, from: data)
+                self.health = decoded
+                self.isOnline = true
+                if let mp = decoded.model_path, !mp.isEmpty, selectedModelPath.isEmpty {
+                    selectedModelPath = mp
+                }
+                if let tps = decoded.last_metrics?.decode_tok_s, tps > 0.1 {
+                    if abs(tps - lastRecordedDecode) > 0.05 || decodeHistory.isEmpty {
+                        lastRecordedDecode = tps
+                        decodeHistory.append(tps)
+                        if decodeHistory.count > 16 { decodeHistory.removeFirst() }
+                    }
+                }
+            } else {
+                self.isOnline = false
+                self.health = nil
+            }
+        } catch {
+            self.isOnline = false
+            self.health = nil
+        }
+    }
+
+    func scanModels() {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let root = "\(home)/.mlx-serve/models"
+        let fm = FileManager.default
+        var found: [DiscoveredModel] = []
+
+        if let orgs = try? fm.contentsOfDirectory(atPath: root) {
+            for org in orgs.sorted() {
+                let orgDir = "\(root)/\(org)"
+                guard let repos = try? fm.contentsOfDirectory(atPath: orgDir) else { continue }
+                for repo in repos.sorted() {
+                    let modelDir = "\(orgDir)/\(repo)"
+                    let cfgPath = "\(modelDir)/config.json"
+                    guard let data = try? Data(contentsOf: URL(fileURLWithPath: cfgPath)),
+                          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+                    let mt = obj["model_type"] as? String ?? ""
+                    let tmt = (obj["text_config"] as? [String: Any])?["model_type"] as? String ?? ""
+                    let arch: String
+                    let label: String
+                    if mt == "qwen4_moe" || tmt == "qwen4_moe_text" {
+                        arch = "qwen4_moe"
+                        label = "Qwen4-35B-A3B"
+                    } else if mt == "qwen4_exp" || tmt == "qwen4_exp_text" {
+                        arch = "qwen4_exp"
+                        label = "Qwen3.8-Flash-Next"
+                    } else {
+                        continue
+                    }
+                    // Quick size estimate of safetensors in directory
+                    var totalBytes: Int64 = 0
+                    if let files = try? fm.contentsOfDirectory(atPath: modelDir) {
+                        for f in files where f.hasSuffix(".safetensors") || f.hasSuffix(".bin") {
+                            if let attrs = try? fm.attributesOfItem(atPath: "\(modelDir)/\(f)"),
+                               let sz = attrs[.size] as? NSNumber {
+                                totalBytes += sz.int64Value
+                            }
+                        }
+                    }
+                    found.append(DiscoveredModel(
+                        id: modelDir,
+                        name: repo,
+                        arch: arch,
+                        archLabel: label,
+                        sizeGB: Double(totalBytes) / 1e9
+                    ))
+                }
+            }
+        }
+        self.models = found
+        if selectedModelPath.isEmpty, let first = found.first {
+            selectedModelPath = first.id
+        }
+    }
+
+    var menuBarLabel: String {
+        guard isOnline, let h = health else { return "BM" }
+        if h.busy == true { return "BM ···" }
+        if h.status == "loading" || h.status == "warming" { return "BM ↻" }
+        if let tps = h.last_metrics?.decode_tok_s, tps > 0.5 {
+            return String(format: "%.0f t/s", tps)
+        }
+        return "BM"
+    }
+
+    var statusColor: Color {
+        guard isOnline, let h = health else { return .gray }
+        if h.busy == true { return Color(red: 0.25, green: 0.85, blue: 1.0) }
+        switch h.status {
+        case "ready": return Color(red: 0.35, green: 0.92, blue: 0.55)
+        case "loading", "warming": return Color(red: 1.0, green: 0.68, blue: 0.20)
+        default: return Color(red: 1.0, green: 0.35, blue: 0.35)
+        }
+    }
+
+    var auxHits: UInt64 { health?.aux_hits ?? health?.ple_hits ?? 0 }
+    var auxMisses: UInt64 { health?.aux_misses ?? health?.ple_misses ?? 0 }
+    var auxHitPct: Double {
+        let tot = auxHits + auxMisses
+        return tot > 0 ? (100.0 * Double(auxHits) / Double(tot)) : 0.0
+    }
+
+    func startOrSwitchServer() {
+        stopServerInternal()
+        guard !selectedModelPath.isEmpty else {
+            statusNote = "Select a model first"
+            return
+        }
+        guard FileManager.default.isExecutableFile(atPath: binaryPath) else {
+            statusNote = "Binary not found at \(binaryPath)"
+            return
+        }
+
+        let selectedArch = models.first(where: { $0.id == selectedModelPath })?.arch ?? "qwen4_moe"
+        var args = [
+            "--serve",
+            "--host", "127.0.0.1",
+            "--port", "\(port)",
+            "--ctx", "\(maxCtx)",
+            "--no-lock",
+            "--keep-alive", "120",
+            "--prefill-bound-ms", "2000",
+            "--model", selectedModelPath
+        ]
+        if selectedArch == "qwen4_moe" {
+            args += ["--ple-io", pleRam ? "ram" : "mmap"]
+            if kvInt8 { args += ["--kv", "int8"] }
+        } else {
+            args += ["--mtp", "\(mtpK)"]
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: binaryPath)
+        proc.arguments = args
+        proc.currentDirectoryURL = URL(fileURLWithPath: Self.projectRoot)
+
+        FileManager.default.createFile(atPath: logPath, contents: nil)
+        if let fh = FileHandle(forWritingAtPath: logPath) {
+            fh.truncateFile(atOffset: 0)
+            proc.standardOutput = fh
+            proc.standardError = fh
+        }
+        do {
+            try proc.run()
+            managedProcess = proc
+            statusNote = "Launching baremetal on :\(port)..."
+            Task {
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                await pollOnce()
+            }
+        } catch {
+            statusNote = "Launch failed: \(error.localizedDescription)"
+        }
+    }
+
+    func stopServer() {
+        stopServerInternal()
+        statusNote = "Stopped server on :\(port)"
+        Task {
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            await pollOnce()
+        }
+    }
+
+    private func stopServerInternal() {
+        if let p = managedProcess, p.isRunning {
+            p.terminate()
+            managedProcess = nil
+        }
+        // Also gracefully stop any baremetal/qwen4flash listening on `port`
+        let killer = Process()
+        killer.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        killer.arguments = ["-c", "lsof -ti tcp:\(port) -sTCP:LISTEN | xargs kill 2>/dev/null || true"]
+        try? killer.run()
+        killer.waitUntilExit()
+    }
+
+    func sendQuickPrompt() {
+        let prompt = quickPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty, !quickBusy else { return }
+        quickBusy = true
+        quickReply = "Generating..."
+
+        Task {
+            defer { Task { @MainActor in self.quickBusy = false } }
+            guard let url = URL(string: "\(baseURL)/v1/chat/completions") else { return }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.timeoutInterval = 120
+            let payload: [String: Any] = [
+                "messages": [["role": "user", "content": prompt]],
+                "max_tokens": 128,
+                "enable_thinking": false,
+                "stream": false
+            ]
+            req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+            do {
+                let (data, _) = try await URLSession.shared.data(for: req)
+                if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let choices = json["choices"] as? [[String: Any]],
+                   let msg = choices.first?["message"] as? [String: Any],
+                   let content = msg["content"] as? String {
+                    self.quickReply = content.trimmingCharacters(in: .whitespacesAndNewlines)
+                } else {
+                    self.quickReply = String(data: data, encoding: .utf8) ?? "Empty response"
+                }
+                await pollOnce()
+            } catch {
+                self.quickReply = "Error: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func copyEndpoint() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString("\(baseURL)/v1", forType: .string)
+        copiedURL = true
+        Task {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            self.copiedURL = false
+        }
+    }
+
+    func openShowcase() {
+        if FileManager.default.fileExists(atPath: showcasePath) {
+            NSWorkspace.shared.open(URL(fileURLWithPath: showcasePath))
+        } else if let url = URL(string: "\(baseURL)/health") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func openLogs() {
+        let p = FileManager.default.fileExists(atPath: logPath) ? logPath : "/tmp/qwen4flash-server.log"
+        NSWorkspace.shared.open(URL(fileURLWithPath: p))
+    }
+}
+
+// MARK: - Theme Palette (Obsidian & Molten Copper)
+
+private enum BMTheme {
+    static let bg = Color(red: 0.055, green: 0.060, blue: 0.072)
+    static let card = Color(red: 0.095, green: 0.102, blue: 0.120)
+    static let border = Color.white.opacity(0.08)
+    static let accent = Color(red: 0.96, green: 0.56, blue: 0.22)     // Molten Copper
+    static let cyan = Color(red: 0.24, green: 0.84, blue: 0.92)       // Electric Cyan
+    static let green = Color(red: 0.32, green: 0.90, blue: 0.54)
+    static let textPrimary = Color(red: 0.95, green: 0.96, blue: 0.98)
+    static let textMuted = Color(red: 0.58, green: 0.62, blue: 0.70)
+}
+
+// MARK: - Popover UI
+
+struct BaremetalPopoverView: View {
+    @ObservedObject var vm: BaremetalViewModel
+    @State private var showControls = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            // Header
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(BMTheme.accent.opacity(0.16))
+                        .frame(width: 30, height: 30)
+                    Image(systemName: "cpu.fill")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(BMTheme.accent)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 6) {
+                        Text("baremetal")
+                            .font(.system(size: 14, weight: .bold, design: .monospaced))
+                            .foregroundColor(BMTheme.textPrimary)
+                        Text("M1 ULTRA")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(BMTheme.accent.opacity(0.18))
+                            .foregroundColor(BMTheme.accent)
+                            .cornerRadius(4)
+                    }
+                    Text("Apple Metal 3.0 · 127.0.0.1:\(vm.port)")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(BMTheme.textMuted)
+                }
+                Spacer()
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(vm.statusColor)
+                        .frame(width: 7, height: 7)
+                    Text(statusBadgeText)
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundColor(vm.statusColor)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(vm.statusColor.opacity(0.12))
+                .cornerRadius(99)
+            }
+
+            // Active Model Summary Card
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(vm.health?.model ?? "No Active Server")
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundColor(BMTheme.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
+                    if let arch = vm.health?.arch_label ?? vm.health?.engine {
+                        Text(arch)
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .foregroundColor(BMTheme.cyan)
+                    }
+                }
+
+                if let h = vm.health {
+                    HStack(spacing: 6) {
+                        pill("CORE \(String(format: "%.1f GB", h.core_gb ?? 0))", color: BMTheme.textMuted)
+                        pill("CTX \((h.max_ctx ?? 0) / 1024)K", color: BMTheme.textMuted)
+                        if let spec = h.spec_mode {
+                            pill("SPEC \(spec.uppercased())", color: BMTheme.accent)
+                        }
+                        if h.residency_active == true {
+                            pill("RESIDENT", color: BMTheme.green)
+                        }
+                    }
+                } else {
+                    Text("Click Switch / Start below to boot baremetal on :\(vm.port)")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(BMTheme.textMuted)
+                }
+            }
+            .padding(10)
+            .background(BMTheme.card)
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(BMTheme.border, lineWidth: 1))
+            .cornerRadius(10)
+
+            // 4-Tile Live Telemetry Grid
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                metricTile(
+                    title: "DECODE",
+                    value: formatRate(vm.health?.last_metrics?.decode_tok_s),
+                    unit: "tok/s",
+                    accent: BMTheme.accent
+                )
+                metricTile(
+                    title: "PREFILL",
+                    value: formatRate(vm.health?.last_metrics?.prefill_tok_s),
+                    unit: "tok/s",
+                    accent: BMTheme.cyan
+                )
+                metricTile(
+                    title: "SPEC AL",
+                    value: String(format: "%.2fx", vm.health?.last_metrics?.avg_tok_round ?? 1.0),
+                    unit: "tok/round",
+                    accent: BMTheme.green
+                )
+                metricTile(
+                    title: "AUX CACHE",
+                    value: String(format: "%.0f%%", vm.auxHitPct),
+                    unit: "\(vm.auxHits) hits",
+                    accent: BMTheme.textPrimary
+                )
+            }
+
+            // Sparkline Throughput Strip
+            if !vm.decodeHistory.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("RECENT DECODE THROUGHPUT")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundColor(BMTheme.textMuted)
+                        Spacer()
+                        Text(String(format: "peak %.1f tok/s", vm.decodeHistory.max() ?? 0))
+                            .font(.system(size: 9, design: .monospaced))
+                            .foregroundColor(BMTheme.accent)
+                    }
+                    HStack(alignment: .bottom, spacing: 3) {
+                        let mx = max(vm.decodeHistory.max() ?? 1.0, 1.0)
+                        ForEach(Array(vm.decodeHistory.enumerated()), id: \.offset) { _, val in
+                            RoundedRectangle(cornerRadius: 2)
+                                .fill(BMTheme.accent.opacity(0.85))
+                                .frame(height: max(4, CGFloat(val / mx) * 24))
+                        }
+                    }
+                    .frame(height: 26, alignment: .bottom)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(BMTheme.card)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(BMTheme.border, lineWidth: 1))
+                .cornerRadius(8)
+            }
+
+            // Unified Memory Gauge
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text("UNIFIED MEMORY")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundColor(BMTheme.textMuted)
+                    Spacer()
+                    Text(String(format: "%.1f / %.0f GB  (wired %.1f GB)",
+                                vm.memory.usedGB, vm.memory.totalGB, vm.memory.wiredGB))
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundColor(BMTheme.textPrimary)
+                }
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        RoundedRectangle(cornerRadius: 4).fill(Color.white.opacity(0.08))
+                        RoundedRectangle(cornerRadius: 4)
+                            .fill(LinearGradient(colors: [BMTheme.cyan, BMTheme.accent], startPoint: .leading, endPoint: .trailing))
+                            .frame(width: geo.size.width * CGFloat(vm.memory.usedFraction))
+                    }
+                }
+                .frame(height: 6)
+            }
+            .padding(10)
+            .background(BMTheme.card)
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(BMTheme.border, lineWidth: 1))
+            .cornerRadius(10)
+
+            // Instant Ping / Quick Prompt
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    TextField("Quick ping prompt...", text: $vm.quickPrompt)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(BMTheme.textPrimary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(Color.white.opacity(0.06))
+                        .cornerRadius(6)
+                        .onSubmit { vm.sendQuickPrompt() }
+                    Button(action: { vm.sendQuickPrompt() }) {
+                        Image(systemName: vm.quickBusy ? "hourglass" : "paperplane.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(.black)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(BMTheme.accent)
+                            .cornerRadius(6)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!vm.isOnline || vm.quickBusy)
+                }
+                if !vm.quickReply.isEmpty {
+                    Text(vm.quickReply)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundColor(BMTheme.textPrimary.opacity(0.9))
+                        .lineLimit(4)
+                        .padding(7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.black.opacity(0.35))
+                        .cornerRadius(6)
+                }
+            }
+
+            // Collapsible Model Switcher & Server Controls
+            DisclosureGroup(isExpanded: $showControls) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Picker("Model", selection: $vm.selectedModelPath) {
+                        ForEach(vm.models) { m in
+                            Text("\(m.name) (\(m.archLabel), \(String(format: "%.0fG", m.sizeGB)))")
+                                .tag(m.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+
+                    HStack(spacing: 10) {
+                        Toggle("PLE RAM", isOn: $vm.pleRam)
+                            .toggleStyle(.checkbox)
+                            .font(.system(size: 10.5))
+                        Toggle("INT8 KV", isOn: $vm.kvInt8)
+                            .toggleStyle(.checkbox)
+                            .font(.system(size: 10.5))
+                        Spacer()
+                        Picker("CTX", selection: $vm.maxCtx) {
+                            Text("32K").tag(32768)
+                            Text("64K").tag(65536)
+                            Text("128K").tag(131072)
+                        }
+                        .labelsHidden()
+                        .frame(width: 72)
+                    }
+                    .foregroundColor(BMTheme.textPrimary)
+
+                    HStack(spacing: 8) {
+                        Button(action: { vm.startOrSwitchServer() }) {
+                            Label(vm.isOnline ? "Switch / Restart" : "Start Server", systemImage: "bolt.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                                .background(BMTheme.accent)
+                                .foregroundColor(.black)
+                                .cornerRadius(7)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button(action: { vm.stopServer() }) {
+                            Label("Stop", systemImage: "stop.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(Color.red.opacity(0.22))
+                                .foregroundColor(Color(red: 1.0, green: 0.48, blue: 0.48))
+                                .cornerRadius(7)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!vm.isOnline)
+                    }
+
+                    if !vm.statusNote.isEmpty {
+                        Text(vm.statusNote)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(BMTheme.textMuted)
+                    }
+                }
+                .padding(.top, 6)
+            } label: {
+                HStack {
+                    Image(systemName: "slider.horizontal.3")
+                        .foregroundColor(BMTheme.accent)
+                    Text("Model Switcher & Server Controls")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(BMTheme.textPrimary)
+                }
+            }
+            .padding(10)
+            .background(BMTheme.card)
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(BMTheme.border, lineWidth: 1))
+            .cornerRadius(10)
+
+            // Action Footer
+            HStack(spacing: 8) {
+                footerBtn(vm.copiedURL ? "Copied /v1" : "Copy URL",
+                          icon: vm.copiedURL ? "checkmark" : "doc.on.doc") { vm.copyEndpoint() }
+                footerBtn("Showcase", icon: "chart.bar.xaxis") { vm.openShowcase() }
+                footerBtn("Logs", icon: "doc.text") { vm.openLogs() }
+                Spacer()
+                Button(action: { NSApp.terminate(nil) }) {
+                    Image(systemName: "power")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(BMTheme.textMuted)
+                        .padding(6)
+                        .background(Color.white.opacity(0.06))
+                        .cornerRadius(6)
+                }
+                .buttonStyle(.plain)
+                .help("Quit BaremetalMenu")
+            }
+        }
+        .padding(14)
+        .frame(width: 380)
+        .background(BMTheme.bg)
+        .preferredColorScheme(.dark)
+    }
+
+    private var statusBadgeText: String {
+        guard vm.isOnline, let h = vm.health else { return "OFFLINE" }
+        if h.busy == true { return "GEN" }
+        return h.status.uppercased()
+    }
+
+    private func formatRate(_ v: Double?) -> String {
+        guard let x = v, x > 0.05 else { return "—" }
+        return x >= 100 ? String(format: "%.0f", x) : String(format: "%.1f", x)
+    }
+
+    private func pill(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+            .foregroundColor(color)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2.5)
+            .background(color.opacity(0.14))
+            .cornerRadius(4)
+    }
+
+    private func metricTile(title: String, value: String, unit: String, accent: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                .foregroundColor(BMTheme.textMuted)
+            HStack(alignment: .lastTextBaseline, spacing: 4) {
+                Text(value)
+                    .font(.system(size: 18, weight: .bold, design: .monospaced))
+                    .foregroundColor(accent)
+                Text(unit)
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundColor(BMTheme.textMuted)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(BMTheme.card)
+        .overlay(RoundedRectangle(cornerRadius: 9).stroke(BMTheme.border, lineWidth: 1))
+        .cornerRadius(9)
+    }
+
+    private func footerBtn(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: icon)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundColor(BMTheme.textPrimary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.white.opacity(0.07))
+                .cornerRadius(6)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - App Entrypoint
+
+@main
+struct BaremetalMenuApp: App {
+    @StateObject private var vm = BaremetalViewModel()
+
+    var body: some Scene {
+        MenuBarExtra {
+            BaremetalPopoverView(vm: vm)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: vm.isOnline ? "bolt.fill" : "bolt.slash")
+                Text(vm.menuBarLabel)
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+            }
+        }
+        .menuBarExtraStyle(.window)
+    }
+}

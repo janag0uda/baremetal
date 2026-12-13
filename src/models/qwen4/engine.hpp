@@ -46,13 +46,16 @@ public:
 
     bool load(const std::string& model_dir, int max_ctx = 8192, bool warm_pages = true,
               bool lock_core = false, bool ple_ram = false, bool kv_int8 = false,
-              const std::string& dflash_dir = "", const std::string& kernel_dir = "");
+              const std::string& dflash_dir = "", const std::string& kernel_dir = "",
+              int prefill_bound_ms = 2000, double keep_alive_sec = 0.0);
     void reset();
     void clear_prefix_cache();
 
     const Qwen4Config& config() const;
     const QwenTokenizer& tokenizer() const;
     uint64_t core_weight_bytes() const;
+    uint64_t residency_bytes() const;
+    bool residency_active() const;
     uint64_t ple_hits() const;
     uint64_t ple_misses() const;
     int current_pos() const;

@@ -1,5 +1,6 @@
 baremetal
 test_kernels
+BaremetalMenu.app/
 *.o
 *.dSYM/
 .DS_Store

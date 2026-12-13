@@ -1,4 +1,5 @@
 #import "engine.hpp"
+#import "../../core/residency.hpp"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <algorithm>
@@ -163,6 +164,9 @@ static SampleOutcome sample_from_logits(const float* logits,
 }
 
 struct QFlashEngine::Impl {
+    baremetal::MetalResidency residency;
+    int prefill_bound_ms = 2000;
+    int adaptive_batch = MAX_BATCH;
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
     id<MTLLibrary> library = nil;
@@ -1742,7 +1746,9 @@ bool QFlashEngine::init(const std::string& model_dir,
                         const std::string& kernel_dir,
                         int max_seq,
                         bool warm_pages,
-                        bool disable_engram)
+                        bool disable_engram,
+                        int prefill_bound_ms,
+                        double keep_alive_sec)
 {
     @autoreleasepool {
         impl_->device = MTLCreateSystemDefaultDevice();
@@ -1750,6 +1756,8 @@ bool QFlashEngine::init(const std::string& model_dir,
         impl_->queue = [impl_->device newCommandQueue];
         impl_->max_seq = max_seq;
         impl_->use_engram = !disable_engram;
+        impl_->prefill_bound_ms = prefill_bound_ms;
+        impl_->adaptive_batch = MAX_BATCH;
 
         // Concatenate kernels.metal + kernels_batch.metal
         std::ifstream kf1(kernel_dir + "/kernels.metal");
@@ -1855,6 +1863,15 @@ bool QFlashEngine::init(const std::string& model_dir,
             !impl_->pso_moe_reduce_hc_batch || !impl_->pso_qsa_top512_batch) return false;
 
         if (!impl_->weights.load(model_dir, impl_->device, warm_pages)) return false;
+
+        if (keep_alive_sec > 0.0 && impl_->residency.init(impl_->device, impl_->queue, keep_alive_sec)) {
+            std::vector<id<MTLBuffer>> rbufs;
+            rbufs.reserve(impl_->weights.shards.size());
+            for (const auto& s : impl_->weights.shards) {
+                if (s.mtl_buf) rbufs.push_back(s.mtl_buf);
+            }
+            impl_->residency.add_buffers(rbufs);
+        }
 
         const auto& cfg = impl_->weights.cfg;
         if (impl_->use_engram && cfg.ple_layer_idx >= 0 && cfg.ple_layer_idx < cfg.num_layers) {
@@ -2051,8 +2068,10 @@ PrefillResult QFlashEngine::prefill_cached(const std::vector<int32_t>& tokens,
         targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
 
         size_t t_idx = 0;
+        impl_->residency.use();
         while (off < total) {
-            size_t limit = std::min<size_t>(total, off + MAX_BATCH);
+            size_t cap = (impl_->prefill_bound_ms > 0) ? (size_t)impl_->adaptive_batch : (size_t)MAX_BATCH;
+            size_t limit = std::min<size_t>(total, off + cap);
             if (t_idx < targets.size() && (size_t)targets[t_idx] < limit) {
                 limit = (size_t)targets[t_idx];
             }
@@ -2060,7 +2079,16 @@ PrefillResult QFlashEngine::prefill_cached(const std::vector<int32_t>& tokens,
             bool is_last = (off + chunk == total);
             uint32_t chunk_start_pos = (uint32_t)impl_->pos;
             int lmode = is_last ? (do_sample ? 4 : 1) : 0;
+            auto tc0 = std::chrono::steady_clock::now();
             impl_->run_batch_forward(tokens.data() + off, chunk, chunk_start_pos, lmode, false);
+            double cms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+            if (impl_->prefill_bound_ms > 0 && chunk >= 64) {
+                if (cms > impl_->prefill_bound_ms && impl_->adaptive_batch > 64) {
+                    impl_->adaptive_batch = std::max<int>(64, (int)chunk / 2);
+                } else if (cms < impl_->prefill_bound_ms * 0.4 && (int)chunk == impl_->adaptive_batch && impl_->adaptive_batch < MAX_BATCH) {
+                    impl_->adaptive_batch = std::min<int>(MAX_BATCH, impl_->adaptive_batch * 2);
+                }
+            }
             impl_->pos += (int)chunk;
             impl_->cached_tokens.insert(impl_->cached_tokens.end(), tokens.begin() + off, tokens.begin() + off + chunk);
 
@@ -2115,6 +2143,7 @@ MTPStats QFlashEngine::generate_mtp(int32_t first_token,
                                     const SamplingParams& sampling)
 {
     MTPStats stats;
+    impl_->residency.use();
     int32_t cur_tok = first_token;
     int generated = 0;
     bool do_sample = (sampling.temperature > 0.0f);
@@ -2587,6 +2616,8 @@ void QFlashEngine::profile_step(int32_t token_id) {
 
 const ModelConfig& QFlashEngine::config() const { return impl_->weights.cfg; }
 uint64_t QFlashEngine::mapped_weight_bytes() const { return impl_->weights.total_mapped_bytes; }
+uint64_t QFlashEngine::residency_bytes() const { return impl_->residency.resident_bytes(); }
+bool QFlashEngine::residency_active() const { return impl_->residency.active(); }
 int QFlashEngine::current_pos() const { return impl_->pos; }
 uint64_t QFlashEngine::engram_hits() const { return impl_->engram.hits(); }
 uint64_t QFlashEngine::engram_misses() const { return impl_->engram.misses(); }
@@ -2611,7 +2642,8 @@ public:
         }
         max_ctx_ = opts.max_ctx;
         default_mtp_k_ = opts.mtp_k;
-        return eng_.init(opts.model_dir, kdir, opts.max_ctx, opts.warm_pages, opts.disable_engram);
+        return eng_.init(opts.model_dir, kdir, opts.max_ctx, opts.warm_pages,
+                         opts.disable_engram, opts.prefill_bound_ms, opts.keep_alive_sec);
     }
 
     void reset() override { eng_.reset_state(); }
@@ -2630,6 +2662,8 @@ public:
         out.eos_token_id = tok_.eos_id;
         out.im_end_token_id = tok_.im_end_id;
         out.core_weight_bytes = eng_.mapped_weight_bytes();
+        out.residency_bytes = eng_.residency_bytes();
+        out.residency_active = eng_.residency_active();
         return out;
     }
 

@@ -1,5 +1,6 @@
 #import "engine.hpp"
 #import "dflash2.hpp"
+#import "../../core/residency.hpp"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <algorithm>
@@ -83,6 +84,9 @@ struct Qwen4Engine::Impl {
     uint32_t seq_pos = 0;
     bool kv_int8 = false;
     bool ple_ram = false;
+    int prefill_bound_ms = 2000;
+    uint32_t adaptive_batch = MAX_BATCH;
+    baremetal::MetalResidency residency;
     dispatch_queue_t ple_q = nil;
 
     // M=1 Decode PSOs
@@ -154,6 +158,7 @@ struct Qwen4Engine::Impl {
     id<MTLComputePipelineState> pso_v_tap_m1 = nil;
     id<MTLComputePipelineState> pso_v_ple_gc = nil;
     id<MTLComputePipelineState> pso_v_ple_commit = nil;
+    id<MTLComputePipelineState> pso_v_dn_fused = nil;
     id<MTLComputePipelineState> pso_v_dn_conv = nil;
     id<MTLComputePipelineState> pso_v_dn_ab = nil;
     id<MTLComputePipelineState> pso_v_dn_scan = nil;
@@ -410,6 +415,7 @@ struct Qwen4Engine::Impl {
         pso_v_tap_m1         = make_pso("tap_copy_m1_h");
         pso_v_ple_gc         = make_pso("ple_gate_conv_add_verify");
         pso_v_ple_commit     = make_pso("ple_commit_conv_state");
+        pso_v_dn_fused       = make_pso("deltanet_verify_fused");
         pso_v_dn_conv        = make_pso("deltanet_conv1d_verify");
         pso_v_dn_ab          = make_pso("deltanet_prep_ab_verify");
         pso_v_dn_scan        = make_pso("deltanet_verify_scan");
@@ -1730,30 +1736,21 @@ struct Qwen4Engine::Impl {
                                  LA.in_proj_qkv, buf_qkv, LA.in_proj_z, buf_z,
                                  LA.in_proj_a,   buf_a,   LA.in_proj_b, buf_b, M);
 
-                    [enc setComputePipelineState:pso_v_dn_conv];
+                    // Single fused DeltaNet verify kernel (conv1d + prep_ab + 128-TG scan: 90 -> 30 dispatches/round!)
+                    [enc setComputePipelineState:pso_v_dn_fused];
                     [enc setBuffer:buf_qkv offset:0 atIndex:0];
-                    [enc setBuffer:dn_conv_state[i] offset:0 atIndex:1];
-                    [enc setBuffer:LA.conv1d_weight.buf offset:LA.conv1d_weight.off atIndex:2];
-                    [enc setBuffer:buf_dn_ver_qkv[i] offset:0 atIndex:3];
-                    [enc setBuffer:buf_dn_ver_conv[i] offset:0 atIndex:4];
-                    [enc setBytes:&M length:4 atIndex:5];
-                    [enc dispatchThreads:MTLSizeMake(8192, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-                    [enc setComputePipelineState:pso_v_dn_ab];
-                    [enc setBuffer:buf_a offset:0 atIndex:0];
-                    [enc setBuffer:buf_b offset:0 atIndex:1];
-                    [enc setBuffer:LA.A_log.buf offset:LA.A_log.off atIndex:2];
-                    [enc setBuffer:LA.dt_bias.buf offset:LA.dt_bias.off atIndex:3];
-                    [enc setBuffer:buf_dn_ver_ab[i] offset:0 atIndex:4];
-                    [enc dispatchThreads:MTLSizeMake(32, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-
-                    [enc setComputePipelineState:pso_v_dn_scan];
-                    [enc setBuffer:buf_dn_ver_conv[i] offset:0 atIndex:0];
                     [enc setBuffer:buf_a offset:0 atIndex:1];
                     [enc setBuffer:buf_b offset:0 atIndex:2];
-                    [enc setBuffer:dn_rec_state[i] offset:0 atIndex:3];
-                    [enc setBuffer:buf_gate offset:0 atIndex:4];
-                    [enc setBytes:&M length:4 atIndex:5];
+                    [enc setBuffer:dn_conv_state[i] offset:0 atIndex:3];
+                    [enc setBuffer:LA.conv1d_weight.buf offset:LA.conv1d_weight.off atIndex:4];
+                    [enc setBuffer:LA.A_log.buf offset:LA.A_log.off atIndex:5];
+                    [enc setBuffer:LA.dt_bias.buf offset:LA.dt_bias.off atIndex:6];
+                    [enc setBuffer:dn_rec_state[i] offset:0 atIndex:7];
+                    [enc setBuffer:buf_gate offset:0 atIndex:8];
+                    [enc setBuffer:buf_dn_ver_qkv[i] offset:0 atIndex:9];
+                    [enc setBuffer:buf_dn_ver_conv[i] offset:0 atIndex:10];
+                    [enc setBuffer:buf_dn_ver_ab[i] offset:0 atIndex:11];
+                    [enc setBytes:&M length:4 atIndex:12];
                     [enc dispatchThreadgroups:MTLSizeMake(128, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
                     [enc setComputePipelineState:pso_v_dn_norm];
@@ -2425,10 +2422,13 @@ Qwen4Engine::~Qwen4Engine() { delete impl_; }
 
 bool Qwen4Engine::load(const std::string& model_dir, int max_ctx, bool warm_pages,
                        bool lock_core, bool ple_ram, bool kv_int8,
-                       const std::string& dflash_dir, const std::string& kernel_dir) {
+                       const std::string& dflash_dir, const std::string& kernel_dir,
+                       int prefill_bound_ms, double keep_alive_sec) {
     impl_->max_ctx = max_ctx;
     impl_->ple_ram = ple_ram;
     impl_->kv_int8 = kv_int8;
+    impl_->prefill_bound_ms = prefill_bound_ms;
+    impl_->adaptive_batch = MAX_BATCH;
     impl_->ple_q = dispatch_queue_create("baremetal.qwen4.ple", DISPATCH_QUEUE_SERIAL);
     impl_->device = MTLCreateSystemDefaultDevice();
     if (!impl_->device) {
@@ -2481,15 +2481,24 @@ bool Qwen4Engine::load(const std::string& model_dir, int max_ctx, bool warm_page
         }
     }
 
+    if (keep_alive_sec > 0.0 && impl_->residency.init(impl_->device, impl_->queue, keep_alive_sec)) {
+        std::vector<id<MTLBuffer>> rbufs;
+        rbufs.reserve(impl_->weights.shards.size() + impl_->weights.extra_bufs.size());
+        for (const auto& s : impl_->weights.shards) if (s.mtl_buf) rbufs.push_back(s.mtl_buf);
+        for (id<MTLBuffer> eb : impl_->weights.extra_bufs) if (eb) rbufs.push_back(eb);
+        impl_->residency.add_buffers(rbufs);
+    }
+
     const char* quant_str = (impl_->weights.moe_is_q4 && impl_->weights.lm_head_is_q6) ? "oQ4e (Q4-MoE/Q6-LM/Q8-dense)" :
                             (impl_->weights.moe_is_q4 ? "Q4-MoE/Q8-dense" : "8-bit");
-    fprintf(stderr, "[qwen4flash] GPU: %s | %s (%.2f GB) | PLE: %s-%s | KV: %s | Spec: %s\n",
+    fprintf(stderr, "[baremetal/qwen4] GPU: %s | %s (%.2f GB) | PLE: %s-%s | KV: %s | Spec: %s | Residency: %s\n",
             [[impl_->device name] UTF8String], quant_str, impl_->weights.core_weight_bytes / 1e9,
             impl_->ple.is_q4() ? "Q4" : "Q8",
             ple_ram ? "RAM" : "mmap+512K", kv_int8 ? "int8" : "fp16",
-            impl_->dflash.is_loaded() ? "DFlash2 (block=8)" : "off");
-    fprintf(stderr, "[qwen4flash] Loaded in %.2fs (metal=%.0fms, tok=%.0fms, weights=%.0fms) | max_ctx=%d\n",
-            (now_ms() - t0) / 1000.0, t_k, t_tok, t_w, max_ctx);
+            impl_->dflash.is_loaded() ? "DFlash2 (block=8)" : "off",
+            impl_->residency.active() ? "MTLResidencySet" : "off");
+    fprintf(stderr, "[baremetal/qwen4] Loaded in %.2fs (metal=%.0fms, tok=%.0fms, weights=%.0fms) | max_ctx=%d | prefill_bound=%dms\n",
+            (now_ms() - t0) / 1000.0, t_k, t_tok, t_w, max_ctx, prefill_bound_ms);
     return true;
 }
 
@@ -2498,6 +2507,8 @@ void Qwen4Engine::clear_prefix_cache() { impl_->clear_checkpoints(); }
 const Qwen4Config& Qwen4Engine::config() const { return impl_->weights.cfg; }
 const QwenTokenizer& Qwen4Engine::tokenizer() const { return impl_->tokenizer; }
 uint64_t Qwen4Engine::core_weight_bytes() const { return impl_->weights.core_weight_bytes; }
+uint64_t Qwen4Engine::residency_bytes() const { return impl_->residency.resident_bytes(); }
+bool Qwen4Engine::residency_active() const { return impl_->residency.active(); }
 uint64_t Qwen4Engine::ple_hits() const { return impl_->ple.hits(); }
 uint64_t Qwen4Engine::ple_misses() const { return impl_->ple.misses(); }
 int Qwen4Engine::current_pos() const { return (int)impl_->seq_pos; }
@@ -2506,6 +2517,7 @@ bool Qwen4Engine::has_dflash() const { return impl_->dflash.is_loaded(); }
 
 int32_t Qwen4Engine::prefill(const std::vector<int32_t>& tokens, double* prefill_ms_out, double* ple_ms_out) {
     if (tokens.empty()) return 0;
+    impl_->residency.use();
     double t0 = now_ms();
     double ple_acc = 0.0;
     int32_t next_tok = 0;
@@ -2513,10 +2525,21 @@ int32_t Qwen4Engine::prefill(const std::vector<int32_t>& tokens, double* prefill
     if (n == 1) {
         next_tok = impl_->run_decode_m1(tokens[0], &ple_acc);
     } else {
-        for (size_t off = 0; off < n; off += MAX_BATCH) {
-            uint32_t chunk = (uint32_t)std::min<size_t>(MAX_BATCH, n - off);
+        for (size_t off = 0; off < n; ) {
+            uint32_t cap = (impl_->prefill_bound_ms > 0) ? impl_->adaptive_batch : MAX_BATCH;
+            uint32_t chunk = (uint32_t)std::min<size_t>(cap, n - off);
             bool last = (off + chunk >= n);
+            double tc0 = now_ms();
             next_tok = impl_->run_batch_chunk(tokens.data() + off, chunk, last, &ple_acc);
+            double cms = now_ms() - tc0;
+            if (impl_->prefill_bound_ms > 0 && chunk >= 64) {
+                if (cms > impl_->prefill_bound_ms && impl_->adaptive_batch > 64) {
+                    impl_->adaptive_batch = std::max<uint32_t>(64, chunk / 2);
+                } else if (cms < impl_->prefill_bound_ms * 0.4 && chunk == impl_->adaptive_batch && impl_->adaptive_batch < MAX_BATCH) {
+                    impl_->adaptive_batch = std::min<uint32_t>(MAX_BATCH, impl_->adaptive_batch * 2);
+                }
+            }
+            off += chunk;
         }
     }
     if (prefill_ms_out) *prefill_ms_out = now_ms() - t0;
@@ -2530,6 +2553,7 @@ PrefillResult Qwen4Engine::prefill_cached(const std::vector<int32_t>& tokens,
 {
     PrefillResult res{};
     if (tokens.empty()) return res;
+    impl_->residency.use();
     double t0 = now_ms();
     double ple_acc = 0.0;
     const size_t n = tokens.size();
@@ -2578,9 +2602,19 @@ PrefillResult Qwen4Engine::prefill_cached(const std::vector<int32_t>& tokens,
                 next_tok = impl_->run_decode_m1(tokens[cur], &ple_acc, sampling, is_final);
                 cur += 1;
             } else {
-                uint32_t chunk = (uint32_t)std::min<size_t>(MAX_BATCH, rem);
+                uint32_t cap = (impl_->prefill_bound_ms > 0) ? impl_->adaptive_batch : MAX_BATCH;
+                uint32_t chunk = (uint32_t)std::min<size_t>(cap, rem);
                 bool need_lg = is_final && (cur + chunk == n);
+                double tc0 = now_ms();
                 next_tok = impl_->run_batch_chunk(tokens.data() + cur, chunk, need_lg, &ple_acc, sampling);
+                double cms = now_ms() - tc0;
+                if (impl_->prefill_bound_ms > 0 && chunk >= 64) {
+                    if (cms > impl_->prefill_bound_ms && impl_->adaptive_batch > 64) {
+                        impl_->adaptive_batch = std::max<uint32_t>(64, chunk / 2);
+                    } else if (cms < impl_->prefill_bound_ms * 0.4 && chunk == impl_->adaptive_batch && impl_->adaptive_batch < MAX_BATCH) {
+                        impl_->adaptive_batch = std::min<uint32_t>(MAX_BATCH, impl_->adaptive_batch * 2);
+                    }
+                }
                 cur += chunk;
             }
         }
@@ -2601,11 +2635,13 @@ PrefillResult Qwen4Engine::prefill_cached(const std::vector<int32_t>& tokens,
 }
 
 int32_t Qwen4Engine::decode_step(int32_t tok_id, double* ple_ms_out, const SamplingParams& sampling) {
+    impl_->residency.use();
     return impl_->run_decode_m1(tok_id, ple_ms_out, sampling, true);
 }
 
 int Qwen4Engine::decode_spec_step(int32_t anchor_tok, int max_emit, std::vector<int32_t>& out_tokens,
                                   double* ple_ms_out, const SamplingParams& sampling) {
+    impl_->residency.use();
     return impl_->run_spec_step(anchor_tok, max_emit, out_tokens, ple_ms_out, sampling);
 }
 
@@ -2697,7 +2733,8 @@ public:
     bool load(const baremetal::LoadOptions& opts) override {
         return eng_.load(opts.model_dir, opts.max_ctx, opts.warm_pages,
                          opts.lock_core, opts.ple_ram, opts.kv_int8,
-                         opts.dflash_dir, opts.kernel_dir);
+                         opts.dflash_dir, opts.kernel_dir,
+                         opts.prefill_bound_ms, opts.keep_alive_sec);
     }
 
     void reset() override { eng_.reset(); }
@@ -2716,6 +2753,8 @@ public:
         out.eos_token_id = c.eos_token_id;
         out.im_end_token_id = c.im_end_token_id;
         out.core_weight_bytes = eng_.core_weight_bytes();
+        out.residency_bytes = eng_.residency_bytes();
+        out.residency_active = eng_.residency_active();
         return out;
     }
 

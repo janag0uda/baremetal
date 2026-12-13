@@ -300,23 +300,29 @@ class HttpServer {
             lms   = load_ms_;
             wms   = warm_ms_;
         }
-        double core_gb = (st >= 1 && engine_) ? ((double)info_.core_weight_bytes / 1e9) : 0.0;
+        EngineInfo live_info = (st >= 1 && engine_) ? engine_->info() : info_;
+        double core_gb = (st >= 1 && engine_) ? ((double)live_info.core_weight_bytes / 1e9) : 0.0;
+        double res_gb  = (st >= 1 && engine_) ? ((double)live_info.residency_bytes / 1e9) : 0.0;
+        bool res_act   = (st >= 1 && engine_) ? live_info.residency_active : false;
         uint64_t ah = (st >= 1 && engine_) ? engine_->aux_hits() : 0;
         uint64_t am = (st >= 1 && engine_) ? engine_->aux_misses() : 0;
-        std::string spec_mode = (st >= 1) ? info_.spec_mode : "pending";
+        std::string spec_mode = (st >= 1) ? live_info.spec_mode : "pending";
 
         char buf[2048];
         snprintf(buf, sizeof(buf),
                  "{\"status\":\"%s\",\"stage\":\"%s\",\"busy\":%s,\"engine\":\"baremetal\","
                  "\"arch\":\"%s\",\"arch_label\":\"%s\",\"spec_mode\":\"%s\","
                  "\"model\":\"%s\",\"model_path\":\"%s\",\"core_gb\":%.2f,\"max_ctx\":%d,"
+                 "\"residency_active\":%s,\"residency_gb\":%.2f,\"prefill_bound_ms\":%d,"
                  "\"load_ms\":%.0f,\"warm_ms\":%.0f,"
                  "\"aux_hits\":%llu,\"aux_misses\":%llu,"
                  "\"last_metrics\":{\"prefill_tok_s\":%.1f,\"decode_tok_s\":%.2f,\"avg_tok_round\":%.2f}}",
                  st_str, json_escape(stage).c_str(), busy_.load() ? "true" : "false",
                  arch_name(arch_), arch_label(arch_), json_escape(spec_mode).c_str(),
                  json_escape(model_name_).c_str(), json_escape(cfg_.load.model_dir).c_str(),
-                 core_gb, cfg_.load.max_ctx, lms, wms,
+                 core_gb, cfg_.load.max_ctx,
+                 res_act ? "true" : "false", res_gb, cfg_.load.prefill_bound_ms,
+                 lms, wms,
                  (unsigned long long)ah, (unsigned long long)am,
                  p_tps, d_tps, s_al);
         send_json(fd, 200, "OK", buf);

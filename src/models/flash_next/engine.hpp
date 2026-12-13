@@ -34,7 +34,9 @@ public:
               const std::string& kernel_dir,
               int max_seq = 16384,
               bool warm_pages = false,
-              bool disable_engram = false);
+              bool disable_engram = false,
+              int prefill_bound_ms = 2000,
+              double keep_alive_sec = 0.0);
 
     void reset_state();
 
@@ -60,6 +62,8 @@ public:
 
     const ModelConfig& config() const;
     uint64_t mapped_weight_bytes() const;
+    uint64_t residency_bytes() const;
+    bool residency_active() const;
     int current_pos() const;
     uint64_t engram_hits() const;
     uint64_t engram_misses() const;
