@@ -1,0 +1,42 @@
+CXX      := clang++
+OBJCXX   := clang++
+CXXFLAGS := -std=c++20 -O3 -ffast-math -mcpu=apple-m1 -fobjc-arc -Wall -Wno-unused-function -Isrc
+LDFLAGS  := -framework Metal -framework Foundation
+
+TARGET   := baremetal
+TEST_BIN := test_kernels
+
+SRCS := src/main.mm \
+        src/models/qwen4/weights.mm \
+        src/models/qwen4/engine.mm \
+        src/models/flash_next/weights.mm \
+        src/models/flash_next/engine.mm
+
+HDRS := src/core/types.hpp \
+        src/core/json.hpp \
+        src/core/tokenizer.hpp \
+        src/core/engine.hpp \
+        src/core/http_server.hpp \
+        src/models/qwen4/weights.hpp \
+        src/models/qwen4/ple_streamer.hpp \
+        src/models/qwen4/dflash2.hpp \
+        src/models/qwen4/engine.hpp \
+        src/models/flash_next/weights.hpp \
+        src/models/flash_next/engram.hpp \
+        src/models/flash_next/engine.hpp
+
+all: $(TARGET)
+
+$(TARGET): $(SRCS) $(HDRS)
+	$(OBJCXX) $(CXXFLAGS) $(SRCS) -o $(TARGET) $(LDFLAGS)
+
+$(TEST_BIN): src/tests/test_kernels.mm src/models/qwen4/kernels.metal src/models/qwen4/kernels_batch.metal src/models/qwen4/kernels_verify.metal src/models/qwen4/dflash2.metal
+	$(OBJCXX) $(CXXFLAGS) src/tests/test_kernels.mm -o $(TEST_BIN) $(LDFLAGS)
+
+test: $(TEST_BIN)
+	./$(TEST_BIN)
+
+clean:
+	rm -f $(TARGET) $(TEST_BIN)
+
+.PHONY: all test clean

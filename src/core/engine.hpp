@@ -1,0 +1,94 @@
+#pragma once
+#include "json.hpp"
+#include "tokenizer.hpp"
+#include "types.hpp"
+#include <cstdint>
+#include <fstream>
+#include <functional>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace baremetal {
+
+class ModelEngine {
+public:
+    virtual ~ModelEngine() = default;
+
+    virtual bool load(const LoadOptions& opts) = 0;
+    virtual void reset() = 0;
+    virtual void clear_prefix_cache() = 0;
+
+    virtual EngineInfo info() const = 0;
+    virtual const QwenTokenizer& tokenizer() const = 0;
+    virtual int current_pos() const = 0;
+    virtual uint64_t aux_hits() const = 0;
+    virtual uint64_t aux_misses() const = 0;
+
+    // Direct prompt prefill without prefix-cache checkpoint overhead (for CLI / benchmarks).
+    virtual PrefillResult prefill(const std::vector<int32_t>& tokens,
+                                  const SamplingParams& sampling = {}) = 0;
+
+    // Prompt prefill with automatic prefix-state caching across turns.
+    virtual PrefillResult prefill_cached(const std::vector<int32_t>& tokens,
+                                         const std::vector<int>& checkpoint_hints = {},
+                                         const SamplingParams& sampling = {}) = 0;
+
+    // Generate up to `max_new_tokens` tokens starting from `first_token` (the token returned by prefill).
+    // Calls `on_token(tok)` for each newly generated token (not for `first_token`); return false to stop early.
+    // `mtp_k_override`: >= 0 overrides Flash-Next's default MTP depth; < 0 uses loaded default.
+    virtual StreamStats generate_stream(int32_t first_token,
+                                        int max_new_tokens,
+                                        int32_t eos_id,
+                                        int32_t im_end_id,
+                                        const SamplingParams& sampling,
+                                        const std::function<bool(int32_t)>& on_token,
+                                        int mtp_k_override = -1) = 0;
+
+    // Warm GPU pipelines during server startup (leaves state reset afterwards).
+    virtual void warm_pipelines() = 0;
+
+    // Per-component GPU breakdown on a single decode step (prints to stdout/stderr).
+    virtual void profile_step(const std::vector<int32_t>& prompt_ids) = 0;
+};
+
+// Auto-detect model architecture from `<model_dir>/config.json`.
+inline ModelArch detect_arch(const std::string& model_dir) {
+    std::ifstream f(model_dir + "/config.json");
+    if (!f) return ModelArch::Unknown;
+    std::stringstream ss;
+    ss << f.rdbuf();
+    try {
+        JsonValue j = JsonParser::parse(ss.str());
+        std::string mt = j.contains("model_type") && j["model_type"].is_str() ? j["model_type"].as_str() : "";
+        std::string tmt;
+        if (j.contains("text_config") && j["text_config"].is_obj()) {
+            const auto& tc = j["text_config"];
+            if (tc.contains("model_type") && tc["model_type"].is_str()) tmt = tc["model_type"].as_str();
+        }
+        if (mt == "qwen4_moe" || tmt == "qwen4_moe_text") return ModelArch::Qwen4Moe;
+        if (mt == "qwen4_exp" || tmt == "qwen4_exp_text") return ModelArch::Qwen38FlashNext;
+        // Fallback by architectures array
+        if (j.contains("architectures") && j["architectures"].is_arr() && !j["architectures"].arr.empty()) {
+            std::string arch = j["architectures"].arr[0].as_str();
+            if (arch.find("Qwen4Moe") != std::string::npos) return ModelArch::Qwen4Moe;
+            if (arch.find("Qwen4Exp") != std::string::npos) return ModelArch::Qwen38FlashNext;
+        }
+    } catch (...) {}
+    return ModelArch::Unknown;
+}
+
+// Backend factories (implemented in src/models/qwen4/engine.mm and src/models/flash_next/engine.mm).
+std::unique_ptr<ModelEngine> create_qwen4_engine();
+std::unique_ptr<ModelEngine> create_flash_next_engine();
+
+inline std::unique_ptr<ModelEngine> create_engine(ModelArch arch) {
+    switch (arch) {
+        case ModelArch::Qwen4Moe: return create_qwen4_engine();
+        case ModelArch::Qwen38FlashNext: return create_flash_next_engine();
+        default: return nullptr;
+    }
+}
+
+} // namespace baremetal

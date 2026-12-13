@@ -1,0 +1,319 @@
+#import "core/engine.hpp"
+#import "core/http_server.hpp"
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+using Clock = std::chrono::steady_clock;
+
+static void print_usage(const char* prog) {
+    fprintf(stderr,
+        "baremetal — Unified Bare-Metal Apple Silicon (M1 Ultra) Metal 3.0 LLM Engine\n"
+        "Auto-detects and runs Qwen4-35B-A3B (qwen4_moe) & Qwen3.8-Flash-Next (qwen4_exp)\n"
+        "\nUsage: %s --model <dir> [options]\n"
+        "Common options:\n"
+        "  --model <dir>       Model directory (auto-detects architecture from config.json)\n"
+        "  --prompt <text>     Prompt text for CLI generation\n"
+        "  --raw               Raw completion mode (no chat template)\n"
+        "  --chat              Apply chat template\n"
+        "  --no-think          Skip reasoning tokens in chat mode\n"
+        "  --max-tokens <n>    Max tokens to generate (default: 128)\n"
+        "  --runs <n>          Number of repeated generation runs (default: 1)\n"
+        "  --ctx <n>           Max KV context length (default: 8192/16384 CLI, 131072 --serve)\n"
+        "  --max-seq <n>       Alias for --ctx\n"
+        "  --quiet             Suppress token output during CLI runs\n"
+        "  --warm / --no-warm  Force or skip initial weight page warm-up\n"
+        "  --kernel-dir <dir>  Override Metal shader directory\n"
+        "  --bench             Run standardized benchmark suite (oracles + 256-tok chat + ~1371-tok prefill)\n"
+        "  --profile           Run per-component GPU breakdown on single-token decode\n"
+        "\nServer options:\n"
+        "  --serve             Run OpenAI-compatible HTTP server (/v1/chat/completions, /v1/models, /health)\n"
+        "  --host <ip>         Bind host for --serve (default: 127.0.0.1)\n"
+        "  --port <n>          Bind port for --serve (default: 8081)\n"
+        "  --showcase <file>   Optional showcase.html path for GET /\n"
+        "\nQwen4-35B-A3B options:\n"
+        "  --lock / --no-lock  mlock() core text weights (default: on)\n"
+        "  --ple-io <mode>     PLE n-gram I/O mode: mmap (default) or ram\n"
+        "  --kv <dtype>        KV cache precision: fp16 (default) or int8\n"
+        "  --dflash <dir>      DFlash 2 drafter dir (auto-enabled if RadixArk/Qwen4-35B-A3B-Dflash2 exists)\n"
+        "  --no-dflash         Disable DFlash 2 speculative decoding\n"
+        "\nQwen3.8-Flash-Next options:\n"
+        "  --mtp <k>           MTP speculative draft depth (default: 3, 0 = disabled)\n"
+        "  --no-engram         Disable SSD Engram table lookups\n",
+        prog);
+}
+
+struct BenchRunOut {
+    std::string text;
+    int prompt_tokens = 0;
+    int total_gen_tokens = 0; // including first_token
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
+    double aux_ms = 0.0;
+    uint64_t aux_hits = 0;
+    uint64_t aux_misses = 0;
+    baremetal::StreamStats ss{};
+};
+
+static BenchRunOut run_once(baremetal::ModelEngine& eng,
+                            const baremetal::EngineInfo& info,
+                            const std::vector<int32_t>& ids,
+                            int max_tokens,
+                            bool print_stream) {
+    BenchRunOut out;
+    out.prompt_tokens = (int)ids.size();
+    eng.reset();
+
+    uint64_t ah0 = eng.aux_hits();
+    uint64_t am0 = eng.aux_misses();
+
+    auto tp0 = Clock::now();
+    baremetal::PrefillResult pf = eng.prefill(ids);
+    auto tp1 = Clock::now();
+    out.prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+
+    int32_t first_tok = pf.first_token;
+    bool hit_eos = (first_tok == info.eos_token_id || first_tok == info.im_end_token_id);
+    if (!hit_eos) {
+        out.total_gen_tokens = 1;
+        std::string piece = eng.tokenizer().decode_token(first_tok);
+        out.text += piece;
+        if (print_stream) {
+            fwrite(piece.data(), 1, piece.size(), stdout);
+            fflush(stdout);
+        }
+    }
+
+    auto td0 = Clock::now();
+    if (!hit_eos && max_tokens > 1) {
+        out.ss = eng.generate_stream(
+            first_tok, max_tokens - 1, info.eos_token_id, info.im_end_token_id, {},
+            [&](int32_t tok) -> bool {
+                out.total_gen_tokens++;
+                std::string piece = eng.tokenizer().decode_token(tok);
+                out.text += piece;
+                if (print_stream) {
+                    fwrite(piece.data(), 1, piece.size(), stdout);
+                    fflush(stdout);
+                }
+                return true;
+            });
+    }
+    auto td1 = Clock::now();
+    out.decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+    out.aux_ms = pf.aux_ms + out.ss.aux_ms;
+    out.aux_hits = eng.aux_hits() - ah0;
+    out.aux_misses = eng.aux_misses() - am0;
+    return out;
+}
+
+int main(int argc, char** argv) {
+    const char* home_env = std::getenv("HOME");
+    std::string home = home_env ? std::string(home_env) : std::string(".");
+
+    baremetal::LoadOptions lopts;
+    lopts.model_dir = home + "/.mlx-serve/models/zviratko/Qwen4-35B-A3B-Uncensored-oQ8e-mtp";
+    lopts.dflash_dir = home + "/.mlx-serve/models/RadixArk/Qwen4-35B-A3B-Dflash2";
+
+    std::string showcase_path = baremetal::executable_dir() + "/showcase.html";
+    std::string prompt = "The capital of France is";
+    std::string host = "127.0.0.1";
+    int port = 8081;
+    int max_tokens = 128;
+    int bench_runs = 1;
+    bool ctx_set = false;
+    bool warm_set = false;
+    bool dflash_disabled = false;
+    bool raw_mode = false;
+    bool chat_mode = false;
+    bool no_think = false;
+    bool run_bench = false;
+    bool run_profile = false;
+    bool serve = false;
+    bool quiet = false;
+
+    for (int i = 1; i < argc; ++i) {
+        const char* a = argv[i];
+        if (!strcmp(a, "--model") && i + 1 < argc) lopts.model_dir = argv[++i];
+        else if (!strcmp(a, "--kernel-dir") && i + 1 < argc) lopts.kernel_dir = argv[++i];
+        else if (!strcmp(a, "--showcase") && i + 1 < argc) showcase_path = argv[++i];
+        else if (!strcmp(a, "--prompt") && i + 1 < argc) prompt = argv[++i];
+        else if (!strcmp(a, "--raw")) raw_mode = true;
+        else if (!strcmp(a, "--chat")) chat_mode = true;
+        else if (!strcmp(a, "--no-think")) no_think = true;
+        else if (!strcmp(a, "--max-tokens") && i + 1 < argc) max_tokens = atoi(argv[++i]);
+        else if ((!strcmp(a, "--ctx") || !strcmp(a, "--max-seq")) && i + 1 < argc) { lopts.max_ctx = atoi(argv[++i]); ctx_set = true; }
+        else if (!strcmp(a, "--runs") && i + 1 < argc) bench_runs = std::max(1, atoi(argv[++i]));
+        else if (!strcmp(a, "--serve")) serve = true;
+        else if (!strcmp(a, "--host") && i + 1 < argc) host = argv[++i];
+        else if (!strcmp(a, "--port") && i + 1 < argc) port = atoi(argv[++i]);
+        else if (!strcmp(a, "--bench")) run_bench = true;
+        else if (!strcmp(a, "--profile")) run_profile = true;
+        else if (!strcmp(a, "--lock")) lopts.lock_core = true;
+        else if (!strcmp(a, "--no-lock")) lopts.lock_core = false;
+        else if (!strcmp(a, "--ple-io") && i + 1 < argc) lopts.ple_ram = (!strcmp(argv[++i], "ram"));
+        else if (!strcmp(a, "--kv") && i + 1 < argc) lopts.kv_int8 = (!strcmp(argv[++i], "int8"));
+        else if (!strcmp(a, "--dflash") && i + 1 < argc) { lopts.dflash_dir = argv[++i]; dflash_disabled = false; }
+        else if (!strcmp(a, "--no-dflash")) { dflash_disabled = true; lopts.dflash_dir.clear(); }
+        else if (!strcmp(a, "--mtp") && i + 1 < argc) lopts.mtp_k = atoi(argv[++i]);
+        else if (!strcmp(a, "--no-engram")) lopts.disable_engram = true;
+        else if (!strcmp(a, "--warm")) { lopts.warm_pages = true; warm_set = true; }
+        else if (!strcmp(a, "--no-warm")) { lopts.warm_pages = false; warm_set = true; }
+        else if (!strcmp(a, "--quiet")) quiet = true;
+        else if (!strcmp(a, "--help") || !strcmp(a, "-h")) { print_usage(argv[0]); return 0; }
+        else {
+            fprintf(stderr, "Unknown option: %s (use --help)\n", a);
+            return 1;
+        }
+    }
+
+    baremetal::ModelArch arch = baremetal::detect_arch(lopts.model_dir);
+    if (arch == baremetal::ModelArch::Unknown) {
+        fprintf(stderr, "[baremetal] Cannot detect architecture from %s/config.json\n", lopts.model_dir.c_str());
+        return 1;
+    }
+
+    if (dflash_disabled || arch != baremetal::ModelArch::Qwen4Moe ||
+        access((lopts.dflash_dir + "/model.safetensors").c_str(), R_OK) != 0) {
+        lopts.dflash_dir.clear();
+    }
+
+    if (!ctx_set) {
+        if (serve) lopts.max_ctx = 131072;
+        else lopts.max_ctx = (arch == baremetal::ModelArch::Qwen38FlashNext) ? 16384 : 8192;
+    }
+    if (!warm_set) {
+        lopts.warm_pages = (serve || arch == baremetal::ModelArch::Qwen4Moe);
+    }
+
+    if (serve) {
+        baremetal::ServerConfig scfg;
+        scfg.host = host;
+        scfg.port = port;
+        scfg.showcase_path = showcase_path;
+        scfg.load = lopts;
+        baremetal::HttpServer server(scfg);
+        return server.run();
+    }
+
+    auto t0 = Clock::now();
+    auto eng = baremetal::create_engine(arch);
+    if (!eng || !eng->load(lopts)) {
+        fprintf(stderr, "[baremetal] Failed to load %s model from %s\n",
+                baremetal::arch_label(arch), lopts.model_dir.c_str());
+        return 1;
+    }
+    auto t_load = Clock::now();
+    baremetal::EngineInfo info = eng->info();
+    fprintf(stderr, "[baremetal] Loaded %s (%s | spec=%s | %.2f GB | max_ctx=%d) in %.0f ms\n",
+            baremetal::arch_label(arch), baremetal::arch_name(arch), info.spec_mode.c_str(),
+            (double)info.core_weight_bytes / 1e9, info.max_ctx,
+            std::chrono::duration<double, std::milli>(t_load - t0).count());
+
+    if (run_bench) {
+        // 1. Warmup
+        auto w_ids = eng->tokenizer().encode("Hello");
+        run_once(*eng, info, w_ids, 16, false);
+
+        auto calc_tg = [](const BenchRunOut& r) {
+            return (r.ss.generated_tokens > 0 && r.decode_ms > 0.0)
+                   ? (r.ss.generated_tokens * 1000.0 / r.decode_ms) : 0.0;
+        };
+        auto calc_al = [](const BenchRunOut& r) {
+            return (r.ss.spec_rounds > 0)
+                   ? ((double)r.ss.generated_tokens / r.ss.spec_rounds) : 1.0;
+        };
+
+        // 2. Oracle #1: raw "The capital of France is"
+        printf("\n=== 1. Greedy Raw Oracle #1 (64 tok) ===\n");
+        auto ids1 = eng->tokenizer().encode("The capital of France is");
+        auto s1 = run_once(*eng, info, ids1, 64, false);
+        printf("Prompt (%d tok): \"The capital of France is\"\n", s1.prompt_tokens);
+        printf("Output:\n%s\n", s1.text.c_str());
+        printf("[Stats] pp=%.1fms (%.1f tok/s) | tg=%d tok in %.1fms (%.2f tok/s, AL=%.2f) | aux=%.2fms (hits=%llu miss=%llu)\n",
+               s1.prefill_ms, s1.prompt_tokens * 1000.0 / std::max(s1.prefill_ms, 1e-3),
+               s1.total_gen_tokens, s1.decode_ms, calc_tg(s1), calc_al(s1),
+               s1.aux_ms, (unsigned long long)s1.aux_hits, (unsigned long long)s1.aux_misses);
+
+        // 3. Oracle #2: raw "def quicksort(arr):"
+        printf("\n=== 2. Greedy Raw Oracle #2 (128 tok) ===\n");
+        auto ids2 = eng->tokenizer().encode("def quicksort(arr):");
+        auto s2 = run_once(*eng, info, ids2, 128, false);
+        printf("Output[:240]:\n%.240s\n", s2.text.c_str());
+        printf("[Stats] pp=%.1fms | tg=%d tok in %.1fms (%.2f tok/s, AL=%.2f) | aux=%.2fms\n",
+               s2.prefill_ms, s2.total_gen_tokens, s2.decode_ms, calc_tg(s2), calc_al(s2), s2.aux_ms);
+
+        // 4. Steady-state 256-token Chat Benchmark (identical prompt across engines)
+        printf("\n=== 3. Chat 256-Token Decode Benchmark ===\n");
+        std::string chat_p = "<|im_start|>user\nWrite a concise Python function to compute the longest increasing subsequence in O(n log n) time, with brief explanation.<|im_end|>\n<|im_start|>assistant\n<think>";
+        auto ids3 = eng->tokenizer().encode(chat_p);
+        for (int r = 1; r <= 2; ++r) {
+            auto s3 = run_once(*eng, info, ids3, 256, false);
+            printf("Run %d: pp=%d tok in %.1fms (%.1f tok/s) | tg=%d tok in %.1fms (%.2f tok/s, AL=%.2f) | aux=%.2fms (hits=%llu miss=%llu)\n",
+                   r, s3.prompt_tokens, s3.prefill_ms, s3.prompt_tokens * 1000.0 / std::max(s3.prefill_ms, 1e-3),
+                   s3.total_gen_tokens, s3.decode_ms, calc_tg(s3), calc_al(s3), s3.aux_ms,
+                   (unsigned long long)s3.aux_hits, (unsigned long long)s3.aux_misses);
+            if (r == 1) printf("Output[:240]: %.240s\n", s3.text.c_str());
+        }
+
+        // 5. Long Prefill (~1371 tokens, identical prompt across engines)
+        printf("\n=== 4. Long Prefill Benchmark (~1371 tok + 64 gen) ===\n");
+        std::string lp;
+        for (int k = 0; k < 40; ++k) {
+            lp += "Apple Silicon M1 Ultra unified memory architecture combines two M1 Max dies over UltraFusion with 800 GB/s memory bandwidth and 48 GPU cores. ";
+        }
+        lp += "\nSummarize the hardware specs in one sentence:";
+        auto ids4 = eng->tokenizer().encode(lp);
+        auto s4 = run_once(*eng, info, ids4, 64, false);
+        printf("pp=%d tok in %.1fms (%.1f tok/s) | tg=%d tok in %.1fms (%.2f tok/s, AL=%.2f) | aux=%.2fms\n",
+               s4.prompt_tokens, s4.prefill_ms, s4.prompt_tokens * 1000.0 / std::max(s4.prefill_ms, 1e-3),
+               s4.total_gen_tokens, s4.decode_ms, calc_tg(s4), calc_al(s4), s4.aux_ms);
+        printf("Output[:200]: %.200s\n", s4.text.c_str());
+    }
+
+    if (run_profile) {
+        auto pids = eng->tokenizer().encode("The capital of France is");
+        eng->profile_step(pids);
+    }
+
+    if (!run_bench && !run_profile) {
+        std::string full_prompt = prompt;
+        if (!raw_mode) {
+            if (arch == baremetal::ModelArch::Qwen4Moe) {
+                full_prompt = "<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n<think>";
+                if (no_think) full_prompt += "</think>";
+            } else if (chat_mode) {
+                full_prompt = "<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+            }
+        }
+        auto ids = eng->tokenizer().encode(full_prompt);
+
+        for (int run = 0; run < bench_runs; ++run) {
+            bool do_print = (!quiet && run == bench_runs - 1);
+            auto r = run_once(*eng, info, ids, max_tokens, do_print);
+            double pp_tps = (r.prefill_ms > 0.0) ? (r.prompt_tokens * 1000.0 / r.prefill_ms) : 0.0;
+            double tg_tps = (r.ss.generated_tokens > 0 && r.decode_ms > 0.0)
+                            ? (r.ss.generated_tokens * 1000.0 / r.decode_ms) : 0.0;
+            double al = (r.ss.spec_rounds > 0) ? ((double)r.ss.generated_tokens / r.ss.spec_rounds) : 1.0;
+
+            fprintf(stderr, "\n[baremetal/%s run %d/%d] Prefill: %d tok in %.1f ms (%.1f tok/s) | Decode: %d tok in %.1f ms (%.2f tok/s, %.2f ms/tok, AL=%.2f)\n",
+                    baremetal::arch_name(arch), run + 1, bench_runs,
+                    r.prompt_tokens, r.prefill_ms, pp_tps,
+                    r.ss.generated_tokens, r.decode_ms, tg_tps,
+                    r.ss.generated_tokens > 0 ? (r.decode_ms / r.ss.generated_tokens) : 0.0, al);
+            if (r.ss.spec_rounds > 0 && r.ss.spec_drafted > 0) {
+                fprintf(stderr, "  [Spec %s] rounds=%d | accepted=%d/%d (%.1f%%) | avg_tok/round=%.2f | draft=%.2fms verify=%.2fms rollback=%.2fms\n",
+                        info.spec_mode.c_str(), r.ss.spec_rounds, r.ss.spec_accepted, r.ss.spec_drafted,
+                        100.0 * r.ss.spec_accepted / r.ss.spec_drafted, al,
+                        r.ss.draft_ms / r.ss.spec_rounds, r.ss.verify_ms / r.ss.spec_rounds,
+                        r.ss.rollback_ms / r.ss.spec_rounds);
+            }
+        }
+    }
+
+    return 0;
+}

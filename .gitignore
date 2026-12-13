@@ -1,0 +1,6 @@
+baremetal
+test_kernels
+*.o
+*.dSYM/
+.DS_Store
+*.log
