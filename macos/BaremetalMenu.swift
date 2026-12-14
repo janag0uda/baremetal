@@ -318,6 +318,10 @@ final class BaremetalViewModel: ObservableObject {
         let pPort = port
 
         Task.detached(priority: .userInitiated) { [weak self] in
+            let lockPath = "/tmp/baremetal-switching.lock"
+            FileManager.default.createFile(atPath: lockPath, contents: Data())
+            defer { try? FileManager.default.removeItem(atPath: lockPath) }
+
             Self.stopServerBlocking(port: pPort, label: label)
 
             if useLaunchAgent {
@@ -382,6 +386,10 @@ final class BaremetalViewModel: ObservableObject {
         }
         statusNote = "Stopping server on :\(pPort)..."
         Task.detached(priority: .userInitiated) { [weak self] in
+            let lockPath = "/tmp/baremetal-switching.lock"
+            FileManager.default.createFile(atPath: lockPath, contents: Data())
+            defer { try? FileManager.default.removeItem(atPath: lockPath) }
+
             Self.stopServerBlocking(port: pPort, label: label)
             await MainActor.run {
                 self?.isOnline = false
