@@ -46,11 +46,18 @@ struct SamplingParams {
     uint64_t seed = 0;        // 0 -> random seed
 };
 
+struct ImageData {
+    std::vector<uint8_t> bytes;
+    std::string mime;
+};
+
 struct PrefillResult {
     int32_t first_token = -1;
     int cached_tokens = 0;
     int computed_tokens = 0;
+    int expanded_prompt_tokens = 0;
     double prefill_ms = 0.0;
+    double vision_ms = 0.0;
     double aux_ms = 0.0;      // PLE / Engram lookup CPU ms
 };
 
@@ -94,6 +101,7 @@ struct EngineInfo {
     uint64_t core_weight_bytes = 0;
     uint64_t residency_bytes = 0;
     bool residency_active = false;
+    bool supports_vision = false;
 };
 
 } // namespace baremetal

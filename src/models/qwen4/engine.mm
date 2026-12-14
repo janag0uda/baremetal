@@ -1,5 +1,6 @@
 #import "engine.hpp"
 #import "dflash2.hpp"
+#import "vision.hpp"
 #import "../../core/residency.hpp"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -123,6 +124,7 @@ struct Qwen4Engine::Impl {
 
     // M>1 Prefill PSOs
     id<MTLComputePipelineState> pso_b_embed_q8 = nil;
+    id<MTLComputePipelineState> pso_b_embed_mm_q8 = nil;
     id<MTLComputePipelineState> pso_b_hc_norm = nil;
     id<MTLComputePipelineState> pso_b_sgmm64_q8 = nil;
     id<MTLComputePipelineState> pso_b_hc_up_epi = nil;
@@ -250,6 +252,10 @@ struct Qwen4Engine::Impl {
     id<MTLBuffer> buf_out_tok = nil;       // [8] uint32
     id<MTLBuffer> buf_out_val = nil;       // [8] FP32
     id<MTLBuffer> buf_dummy = nil;         // [64] FP32
+    id<MTLBuffer> buf_vis_idx = nil;       // [MAX_BATCH] int32
+    id<MTLBuffer> buf_pos3d = nil;         // [MAX_BATCH] int4 (t, h, w, 0)
+    Qwen4VisionEncoder vision;
+    int32_t rope_delta = 0;
 
     // Small-M Verify & DFlash 2 Scratch Buffers
     id<MTLBuffer> buf_df_taps = nil;       // [MAX_BATCH, 5*2048] FP32 (captured taps for DFlash 2)
@@ -271,6 +277,7 @@ struct Qwen4Engine::Impl {
     // Exact prefix-state checkpoints (~63 MB each: 30x DeltaNet conv+rec + PLE conv+hist + optional 10.8 MB DFlash2 rings)
     struct PrefixCheckpoint {
         std::vector<int32_t> tokens;
+        int32_t rope_delta = 0;
         int64_t ple_hist[2] = {0, 0};
         std::vector<uint8_t> ple_conv;
         std::vector<std::vector<uint8_t>> dn_conv;
@@ -386,7 +393,8 @@ struct Qwen4Engine::Impl {
         pso_cast_f16    = make_pso("cast_f32_to_f16");
 
         // M>1 Prefill PSOs
-        pso_b_embed_q8   = make_pso("embed_tile_hc_batch_q8");
+        pso_b_embed_q8    = make_pso("embed_tile_hc_batch_q8");
+        pso_b_embed_mm_q8 = make_pso("embed_tile_hc_batch_mm_q8");
         pso_b_hc_norm    = make_pso("hc_norm_batch");
         pso_b_sgmm64_q8  = make_pso("qgemm_prefill_sgmm64_q8");
         pso_b_hc_up_epi  = make_pso("hc_up_reduce_epilogue");
@@ -455,7 +463,7 @@ struct Qwen4Engine::Impl {
                pso_attn_prep_all && pso_attn_prep_all_i8 && pso_qsa_score && pso_qsa_sel &&
                pso_attn_sdpa && pso_attn_sdpa_i8 && pso_moe_router && pso_moe_topk8 && pso_moe_sh_gu &&
                pso_moe_gu9 && pso_moe_r8_gu_q4 && pso_moe_r8_gu_q6 && pso_moe_dn9 && pso_moe_dn9_q4 && pso_moe_dn9_q6 &&
-               pso_lm1_q8 && pso_lm1_q6 && pso_lm2 && pso_cast_f16 && pso_b_embed_q8 && pso_b_hc_norm && pso_b_sgmm64_q8 &&
+               pso_lm1_q8 && pso_lm1_q6 && pso_lm2 && pso_cast_f16 && pso_b_embed_q8 && pso_b_embed_mm_q8 && pso_b_hc_norm && pso_b_sgmm64_q8 &&
                pso_b_hc_up_epi && pso_b_ple_gc && pso_b_dn_conv && pso_b_dn_prep && pso_b_dn_scan &&
                pso_b_dn_ng && pso_b_attn_q && pso_b_attn_kv && pso_b_attn_kv_i8 && pso_b_qsa_idx && pso_b_qsa_cmp &&
                pso_b_qsa_score && pso_b_qsa_sel && pso_b_attn_sdpa && pso_b_attn_sdpa_i8 && pso_b_moe_router &&
@@ -546,6 +554,8 @@ struct Qwen4Engine::Impl {
         buf_out_tok    = alloc_shared(64);
         buf_out_val    = alloc_shared(64);
         buf_dummy      = alloc_shared(256);
+        buf_vis_idx    = alloc_shared((size_t)MAX_BATCH * sizeof(int32_t));
+        buf_pos3d      = alloc_shared((size_t)MAX_BATCH * 4 * sizeof(int32_t));
 
         // Verify + DFlash 2 scratch buffers
         buf_df_taps       = alloc_private((size_t)MAX_BATCH * 10240 * sizeof(float));
@@ -571,6 +581,7 @@ struct Qwen4Engine::Impl {
 
     void reset_states() {
         seq_pos = 0;
+        rope_delta = 0;
         draft_ready = false;
         ple.reset();
         dflash.reset();
@@ -599,6 +610,7 @@ struct Qwen4Engine::Impl {
         }
         PrefixCheckpoint cp;
         cp.tokens.assign(tok_data, tok_data + len);
+        cp.rope_delta = rope_delta;
         ple.get_hist(cp.ple_hist);
         if (ple_conv_state) {
             size_t sz = [ple_conv_state length];
@@ -630,6 +642,7 @@ struct Qwen4Engine::Impl {
 
     void restore_checkpoint(const PrefixCheckpoint& cp) {
         seq_pos = (uint32_t)cp.tokens.size();
+        rope_delta = cp.rope_delta;
         draft_ready = false;
         ple.set_hist(cp.ple_hist);
         if (ple_conv_state && !cp.ple_conv.empty()) {
@@ -915,6 +928,7 @@ struct Qwen4Engine::Impl {
             [enc setBytes:&mseq length:4 atIndex:18];
             [enc setBytes:&theta length:4 atIndex:19];
             [enc setBytes:&eps length:4 atIndex:20];
+            [enc setBytes:&rope_delta length:4 atIndex:21];
         } else {
             [enc setComputePipelineState:pso_attn_prep_all];
             [enc setBuffer:buf_qkv offset:0 atIndex:0];
@@ -936,6 +950,7 @@ struct Qwen4Engine::Impl {
             [enc setBytes:&mseq length:4 atIndex:16];
             [enc setBytes:&theta length:4 atIndex:17];
             [enc setBytes:&eps length:4 atIndex:18];
+            [enc setBytes:&rope_delta length:4 atIndex:19];
         }
         [enc dispatchThreadgroups:MTLSizeMake(23, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         maybe_bar(enc, conc);
@@ -1147,7 +1162,10 @@ struct Qwen4Engine::Impl {
     }
 
     int32_t run_batch_chunk(const int32_t* toks, uint32_t M, bool need_logits, double* ple_ms_acc,
-                            const SamplingParams& sampling = {}) {
+                            const SamplingParams& sampling = {},
+                            id<MTLBuffer> vis_emb_buf = nil,
+                            const int32_t* vis_idx_chunk = nullptr,
+                            const int32_t* pos3d_chunk = nullptr) {
         uint32_t pos0 = seq_pos;
         double tp0 = now_ms();
         ple.lookup_batch(toks, M, (float*)[buf_ple_emb contents]);
@@ -1155,6 +1173,15 @@ struct Qwen4Engine::Impl {
 
         uint32_t* td = (uint32_t*)[buf_tok_ids contents];
         for (uint32_t m = 0; m < M; ++m) td[m] = (uint32_t)toks[m];
+
+        bool is_mm = (vis_emb_buf != nil && vis_idx_chunk != nullptr);
+        if (is_mm) {
+            std::memcpy([buf_vis_idx contents], vis_idx_chunk, (size_t)M * sizeof(int32_t));
+        }
+        uint32_t use_mrope = (pos3d_chunk != nullptr) ? 1u : 0u;
+        if (use_mrope) {
+            std::memcpy([buf_pos3d contents], pos3d_chunk, (size_t)M * 4 * sizeof(int32_t));
+        }
 
         @autoreleasepool {
             id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -1166,14 +1193,27 @@ struct Qwen4Engine::Impl {
             float theta = weights.cfg.rope_theta;
             uint32_t mseq = (uint32_t)max_ctx;
 
-            [enc setComputePipelineState:pso_b_embed_q8];
-            [enc setBuffer:weights.embed_tokens.w_buf offset:weights.embed_tokens.w_off atIndex:0];
-            [enc setBuffer:weights.embed_tokens.s_buf offset:weights.embed_tokens.s_off atIndex:1];
-            [enc setBuffer:weights.embed_tokens.b_buf offset:weights.embed_tokens.b_off atIndex:2];
-            [enc setBuffer:buf_tok_ids offset:0 atIndex:3];
-            [enc setBuffer:buf_hc offset:0 atIndex:4];
-            [enc setBytes:&D length:4 atIndex:5];
-            [enc setBytes:&M length:4 atIndex:6];
+            if (is_mm) {
+                [enc setComputePipelineState:pso_b_embed_mm_q8];
+                [enc setBuffer:weights.embed_tokens.w_buf offset:weights.embed_tokens.w_off atIndex:0];
+                [enc setBuffer:weights.embed_tokens.s_buf offset:weights.embed_tokens.s_off atIndex:1];
+                [enc setBuffer:weights.embed_tokens.b_buf offset:weights.embed_tokens.b_off atIndex:2];
+                [enc setBuffer:buf_tok_ids offset:0 atIndex:3];
+                [enc setBuffer:buf_hc offset:0 atIndex:4];
+                [enc setBuffer:vis_emb_buf offset:0 atIndex:5];
+                [enc setBuffer:buf_vis_idx offset:0 atIndex:6];
+                [enc setBytes:&D length:4 atIndex:7];
+                [enc setBytes:&M length:4 atIndex:8];
+            } else {
+                [enc setComputePipelineState:pso_b_embed_q8];
+                [enc setBuffer:weights.embed_tokens.w_buf offset:weights.embed_tokens.w_off atIndex:0];
+                [enc setBuffer:weights.embed_tokens.s_buf offset:weights.embed_tokens.s_off atIndex:1];
+                [enc setBuffer:weights.embed_tokens.b_buf offset:weights.embed_tokens.b_off atIndex:2];
+                [enc setBuffer:buf_tok_ids offset:0 atIndex:3];
+                [enc setBuffer:buf_hc offset:0 atIndex:4];
+                [enc setBytes:&D length:4 atIndex:5];
+                [enc setBytes:&M length:4 atIndex:6];
+            }
             [enc dispatchThreads:MTLSizeMake(D, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             barrier();
 
@@ -1304,6 +1344,9 @@ struct Qwen4Engine::Impl {
                     [enc setBytes:&pos0 length:4 atIndex:4];
                     [enc setBytes:&theta length:4 atIndex:5];
                     [enc setBytes:&eps length:4 atIndex:6];
+                    [enc setBuffer:buf_pos3d offset:0 atIndex:7];
+                    [enc setBytes:&use_mrope length:4 atIndex:8];
+                    [enc setBytes:&rope_delta length:4 atIndex:9];
                     [enc dispatchThreadgroups:MTLSizeMake(16, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
                     if (kv_int8) {
@@ -1319,6 +1362,9 @@ struct Qwen4Engine::Impl {
                         [enc setBytes:&mseq length:4 atIndex:8];
                         [enc setBytes:&theta length:4 atIndex:9];
                         [enc setBytes:&eps length:4 atIndex:10];
+                        [enc setBuffer:buf_pos3d offset:0 atIndex:11];
+                        [enc setBytes:&use_mrope length:4 atIndex:12];
+                        [enc setBytes:&rope_delta length:4 atIndex:13];
                     } else {
                         [enc setComputePipelineState:pso_b_attn_kv];
                         [enc setBuffer:buf_a offset:0 atIndex:0];
@@ -1330,6 +1376,9 @@ struct Qwen4Engine::Impl {
                         [enc setBytes:&mseq length:4 atIndex:6];
                         [enc setBytes:&theta length:4 atIndex:7];
                         [enc setBytes:&eps length:4 atIndex:8];
+                        [enc setBuffer:buf_pos3d offset:0 atIndex:9];
+                        [enc setBytes:&use_mrope length:4 atIndex:10];
+                        [enc setBytes:&rope_delta length:4 atIndex:11];
                     }
                     [enc dispatchThreadgroups:MTLSizeMake(2, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
@@ -1344,6 +1393,9 @@ struct Qwen4Engine::Impl {
                     [enc setBytes:&M length:4 atIndex:7];
                     [enc setBytes:&theta length:4 atIndex:8];
                     [enc setBytes:&eps length:4 atIndex:9];
+                    [enc setBuffer:buf_pos3d offset:0 atIndex:10];
+                    [enc setBytes:&use_mrope length:4 atIndex:11];
+                    [enc setBytes:&rope_delta length:4 atIndex:12];
                     [enc dispatchThreadgroups:MTLSizeMake(5, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     barrier();
 
@@ -1357,6 +1409,7 @@ struct Qwen4Engine::Impl {
                         [enc setBytes:&prev_blks length:4 atIndex:3];
                         [enc setBytes:&theta length:4 atIndex:4];
                         [enc setBytes:&eps length:4 atIndex:5];
+                        [enc setBytes:&rope_delta length:4 atIndex:6];
                         [enc dispatchThreadgroups:MTLSizeMake(new_blks - prev_blks, 1, 1)
                             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                         barrier();
@@ -1782,6 +1835,7 @@ struct Qwen4Engine::Impl {
                                  FA.q_proj, buf_qkv, FA.k_proj, buf_a,
                                  FA.v_proj, buf_b,   FA.indexer_qk_proj, buf_idx_qk, M);
 
+                    uint32_t no_mrope = 0u;
                     [enc setComputePipelineState:pso_b_attn_q];
                     [enc setBuffer:buf_qkv offset:0 atIndex:0];
                     [enc setBuffer:FA.q_norm.buf offset:FA.q_norm.off atIndex:1];
@@ -1790,6 +1844,9 @@ struct Qwen4Engine::Impl {
                     [enc setBytes:&pos0 length:4 atIndex:4];
                     [enc setBytes:&theta length:4 atIndex:5];
                     [enc setBytes:&eps length:4 atIndex:6];
+                    [enc setBuffer:buf_pos3d offset:0 atIndex:7];
+                    [enc setBytes:&no_mrope length:4 atIndex:8];
+                    [enc setBytes:&rope_delta length:4 atIndex:9];
                     [enc dispatchThreadgroups:MTLSizeMake(16, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
                     if (kv_int8) {
@@ -1805,6 +1862,9 @@ struct Qwen4Engine::Impl {
                         [enc setBytes:&mseq length:4 atIndex:8];
                         [enc setBytes:&theta length:4 atIndex:9];
                         [enc setBytes:&eps length:4 atIndex:10];
+                        [enc setBuffer:buf_pos3d offset:0 atIndex:11];
+                        [enc setBytes:&no_mrope length:4 atIndex:12];
+                        [enc setBytes:&rope_delta length:4 atIndex:13];
                     } else {
                         [enc setComputePipelineState:pso_b_attn_kv];
                         [enc setBuffer:buf_a offset:0 atIndex:0];
@@ -1816,6 +1876,9 @@ struct Qwen4Engine::Impl {
                         [enc setBytes:&mseq length:4 atIndex:6];
                         [enc setBytes:&theta length:4 atIndex:7];
                         [enc setBytes:&eps length:4 atIndex:8];
+                        [enc setBuffer:buf_pos3d offset:0 atIndex:9];
+                        [enc setBytes:&no_mrope length:4 atIndex:10];
+                        [enc setBytes:&rope_delta length:4 atIndex:11];
                     }
                     [enc dispatchThreadgroups:MTLSizeMake(2, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
@@ -1830,6 +1893,9 @@ struct Qwen4Engine::Impl {
                     [enc setBytes:&M length:4 atIndex:7];
                     [enc setBytes:&theta length:4 atIndex:8];
                     [enc setBytes:&eps length:4 atIndex:9];
+                    [enc setBuffer:buf_pos3d offset:0 atIndex:10];
+                    [enc setBytes:&no_mrope length:4 atIndex:11];
+                    [enc setBytes:&rope_delta length:4 atIndex:12];
                     [enc dispatchThreadgroups:MTLSizeMake(5, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
                     uint32_t prev_blks = pos0 >> 2;
@@ -1842,6 +1908,7 @@ struct Qwen4Engine::Impl {
                         [enc setBytes:&prev_blks length:4 atIndex:3];
                         [enc setBytes:&theta length:4 atIndex:4];
                         [enc setBytes:&eps length:4 atIndex:5];
+                        [enc setBytes:&rope_delta length:4 atIndex:6];
                         [enc dispatchThreadgroups:MTLSizeMake(new_blks - prev_blks, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     }
                     if (new_blks > 512u) {
@@ -2503,17 +2570,20 @@ bool Qwen4Engine::load(const std::string& model_dir, int max_ctx, bool warm_page
         impl_->residency.add_buffers(rbufs);
     }
 
+    impl_->vision.probe(impl_->device, impl_->queue, model_dir);
+
     const char* quant_str =
         (impl_->weights.moe_bits == 4 && impl_->weights.lm_head_is_q6) ? "oQ4e (Q4-MoE/Q6-LM/Q8-dense)" :
         (impl_->weights.moe_bits == 4) ? "Q4-MoE/Q8-dense" :
         (impl_->weights.moe_bits == 6 && impl_->weights.lm_head_is_q6) ? "oQ6e (Q6-MoE/Q6-LM/Q8-dense)" :
         (impl_->weights.moe_bits == 6) ? "oQ6e (Q6-MoE/Q8-dense)" :
         "8-bit";
-    fprintf(stderr, "[baremetal/qwen4] GPU: %s | %s (%.2f GB) | PLE: Q%d-%s | KV: %s | Spec: %s | Residency: %s\n",
+    fprintf(stderr, "[baremetal/qwen4] GPU: %s | %s (%.2f GB) | PLE: Q%d-%s | KV: %s | Spec: %s | Vision: %s | Residency: %s\n",
             [[impl_->device name] UTF8String], quant_str, impl_->weights.core_weight_bytes / 1e9,
             impl_->ple.bits(),
             ple_ram ? "RAM" : "mmap+512K", kv_int8 ? "int8" : "fp16",
             impl_->dflash.is_loaded() ? "DFlash2 (block=8)" : "off",
+            impl_->vision.is_available() ? "ViT-27L (lazy)" : "off",
             impl_->residency.active() ? "MTLResidencySet" : "off");
     fprintf(stderr, "[baremetal/qwen4] Loaded in %.2fs (metal=%.0fms, tok=%.0fms, weights=%.0fms) | max_ctx=%d | prefill_bound=%dms\n",
             (now_ms() - t0) / 1000.0, t_k, t_tok, t_w, max_ctx, prefill_bound_ms);
@@ -2532,6 +2602,125 @@ uint64_t Qwen4Engine::ple_misses() const { return impl_->ple.misses(); }
 int Qwen4Engine::current_pos() const { return (int)impl_->seq_pos; }
 int Qwen4Engine::max_ctx() const { return impl_->max_ctx; }
 bool Qwen4Engine::has_dflash() const { return impl_->dflash.is_loaded(); }
+bool Qwen4Engine::supports_vision() const { return impl_->vision.is_available(); }
+
+PrefillResult Qwen4Engine::prefill_multimodal(const std::vector<int32_t>& tokens,
+                                              const std::vector<ImageData>& images,
+                                              const SamplingParams& sampling)
+{
+    if (images.empty() || !impl_->vision.is_available()) {
+        return prefill_cached(tokens, {}, sampling);
+    }
+
+    PrefillResult res{};
+    impl_->residency.use();
+
+    // 1. Encode all images via native Metal ViT
+    double tv0 = now_ms();
+    std::vector<EncodedImage> enc_imgs;
+    enc_imgs.reserve(images.size());
+    size_t total_vis_tokens = 0;
+    for (size_t i = 0; i < images.size(); ++i) {
+        EncodedImage ei;
+        std::string err;
+        if (!impl_->vision.encode_image(images[i].bytes.data(), images[i].bytes.size(), ei, &err)) {
+            fprintf(stderr, "[baremetal/vision] Image %zu encode failed: %s\n", i, err.c_str());
+            return prefill_cached(tokens, {}, sampling);
+        }
+        total_vis_tokens += (size_t)ei.num_tokens;
+        enc_imgs.push_back(std::move(ei));
+    }
+    res.vision_ms = now_ms() - tv0;
+
+    // 2. Concatenate vision embeddings into a single Metal buffer [total_vis_tokens, 2048]
+    const int D = impl_->weights.cfg.hidden_size; // 2048
+    id<MTLBuffer> buf_vis_all = [impl_->device newBufferWithLength:(total_vis_tokens * (size_t)D * sizeof(float))
+                                                           options:MTLResourceStorageModeShared];
+    float* vis_dst = (float*)[buf_vis_all contents];
+    std::vector<int32_t> img_vis_offsets(enc_imgs.size(), 0);
+    int32_t vcursor = 0;
+    for (size_t i = 0; i < enc_imgs.size(); ++i) {
+        img_vis_offsets[i] = vcursor;
+        std::memcpy(vis_dst + (size_t)vcursor * D, enc_imgs[i].embeddings.data(),
+                    enc_imgs[i].embeddings.size() * sizeof(float));
+        vcursor += enc_imgs[i].num_tokens;
+    }
+
+    // 3. Expand <|image_pad|> (248056) placeholders & build exact Qwen4 3D M-RoPE positions
+    static constexpr int32_t IMAGE_PAD_ID = 248056;
+    std::vector<int32_t> exp_tokens;
+    std::vector<int32_t> vis_idx;
+    std::vector<int32_t> pos3d; // flat [len, 4]: (t, h, w, 0)
+    exp_tokens.reserve(tokens.size() + total_vis_tokens);
+    vis_idx.reserve(tokens.size() + total_vis_tokens);
+    pos3d.reserve((tokens.size() + total_vis_tokens) * 4);
+
+    int32_t cur_pos = 0;
+    size_t img_i = 0;
+    for (size_t ti = 0; ti < tokens.size(); ++ti) {
+        if (tokens[ti] == IMAGE_PAD_ID && img_i < enc_imgs.size()) {
+            const auto& ei = enc_imgs[img_i];
+            int32_t base_v = img_vis_offsets[img_i];
+            int32_t local_v = 0;
+            for (int hi = 0; hi < ei.merged_h; ++hi) {
+                for (int wi = 0; wi < ei.merged_w; ++wi) {
+                    exp_tokens.push_back(IMAGE_PAD_ID);
+                    vis_idx.push_back(base_v + local_v++);
+                    pos3d.push_back(cur_pos);
+                    pos3d.push_back(cur_pos + hi);
+                    pos3d.push_back(cur_pos + wi);
+                    pos3d.push_back(0);
+                }
+            }
+            cur_pos += std::max(ei.merged_h, ei.merged_w);
+            ++img_i;
+        } else {
+            exp_tokens.push_back(tokens[ti]);
+            vis_idx.push_back(-1);
+            pos3d.push_back(cur_pos);
+            pos3d.push_back(cur_pos);
+            pos3d.push_back(cur_pos);
+            pos3d.push_back(0);
+            cur_pos += 1;
+        }
+    }
+
+    // 4. Reset states, compute exact mrope_position_delta for subsequent decode/verify, and prefill chunks
+    impl_->reset_states();
+    impl_->clear_checkpoints();
+    impl_->rope_delta = cur_pos - (int32_t)exp_tokens.size();
+
+    double t0 = now_ms();
+    double ple_acc = 0.0;
+    int32_t next_tok = 0;
+    size_t n = exp_tokens.size();
+    for (size_t off = 0; off < n; ) {
+        uint32_t cap = (impl_->prefill_bound_ms > 0) ? impl_->adaptive_batch : MAX_BATCH;
+        uint32_t chunk = (uint32_t)std::min<size_t>(cap, n - off);
+        bool last = (off + chunk >= n);
+        double tc0 = now_ms();
+        next_tok = impl_->run_batch_chunk(
+            exp_tokens.data() + off, chunk, last, &ple_acc, sampling,
+            buf_vis_all, vis_idx.data() + off, pos3d.data() + off * 4);
+        double cms = now_ms() - tc0;
+        if (impl_->prefill_bound_ms > 0 && chunk >= 64) {
+            if (cms > impl_->prefill_bound_ms && impl_->adaptive_batch > 64) {
+                impl_->adaptive_batch = std::max<uint32_t>(64, chunk / 2);
+            } else if (cms < impl_->prefill_bound_ms * 0.4 && chunk == impl_->adaptive_batch && impl_->adaptive_batch < MAX_BATCH) {
+                impl_->adaptive_batch = std::min<uint32_t>(MAX_BATCH, impl_->adaptive_batch * 2);
+            }
+        }
+        off += chunk;
+    }
+
+    res.first_token = next_tok;
+    res.cached_tokens = 0;
+    res.computed_tokens = (int)n;
+    res.expanded_prompt_tokens = (int)n;
+    res.prefill_ms = now_ms() - t0;
+    res.aux_ms = ple_acc;
+    return res;
+}
 
 int32_t Qwen4Engine::prefill(const std::vector<int32_t>& tokens, double* prefill_ms_out, double* ple_ms_out) {
     if (tokens.empty()) return 0;
@@ -2773,6 +2962,7 @@ public:
         out.core_weight_bytes = eng_.core_weight_bytes();
         out.residency_bytes = eng_.residency_bytes();
         out.residency_active = eng_.residency_active();
+        out.supports_vision = eng_.supports_vision();
         return out;
     }
 
@@ -2793,6 +2983,12 @@ public:
                                             const std::vector<int>& checkpoint_hints,
                                             const baremetal::SamplingParams& sampling) override {
         return eng_.prefill_cached(tokens, checkpoint_hints, sampling);
+    }
+
+    baremetal::PrefillResult prefill_multimodal(const std::vector<int32_t>& tokens,
+                                                const std::vector<baremetal::ImageData>& images,
+                                                const baremetal::SamplingParams& sampling) override {
+        return eng_.prefill_multimodal(tokens, images, sampling);
     }
 
     baremetal::StreamStats generate_stream(int32_t first_token,

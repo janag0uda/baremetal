@@ -65,7 +65,8 @@ static BenchRunOut run_once(baremetal::ModelEngine& eng,
                             const baremetal::EngineInfo& info,
                             const std::vector<int32_t>& ids,
                             int max_tokens,
-                            bool print_stream) {
+                            bool print_stream,
+                            const std::vector<baremetal::ImageData>& images = {}) {
     BenchRunOut out;
     out.prompt_tokens = (int)ids.size();
     eng.reset();
@@ -74,8 +75,11 @@ static BenchRunOut run_once(baremetal::ModelEngine& eng,
     uint64_t am0 = eng.aux_misses();
 
     auto tp0 = Clock::now();
-    baremetal::PrefillResult pf = eng.prefill(ids);
+    baremetal::PrefillResult pf = images.empty()
+        ? eng.prefill(ids)
+        : eng.prefill_multimodal(ids, images);
     auto tp1 = Clock::now();
+    if (pf.expanded_prompt_tokens > 0) out.prompt_tokens = pf.expanded_prompt_tokens;
     out.prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
 
     int32_t first_tok = pf.first_token;
@@ -138,6 +142,7 @@ int main(int argc, char** argv) {
     bool run_profile = false;
     bool serve = false;
     bool quiet = false;
+    std::vector<std::string> image_paths;
 
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
@@ -145,6 +150,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(a, "--kernel-dir") && i + 1 < argc) lopts.kernel_dir = argv[++i];
         else if (!strcmp(a, "--showcase") && i + 1 < argc) showcase_path = argv[++i];
         else if (!strcmp(a, "--prompt") && i + 1 < argc) prompt = argv[++i];
+        else if (!strcmp(a, "--image") && i + 1 < argc) image_paths.push_back(argv[++i]);
         else if (!strcmp(a, "--raw")) raw_mode = true;
         else if (!strcmp(a, "--chat")) chat_mode = true;
         else if (!strcmp(a, "--no-think")) no_think = true;
@@ -289,20 +295,35 @@ int main(int argc, char** argv) {
     }
 
     if (!run_bench && !run_profile) {
-        std::string full_prompt = prompt;
+        std::vector<baremetal::ImageData> cli_images;
+        std::string img_prefix;
+        for (const auto& ip : image_paths) {
+            std::ifstream f(ip, std::ios::binary);
+            if (!f) {
+                fprintf(stderr, "[baremetal] Failed to open image: %s\n", ip.c_str());
+                return 1;
+            }
+            baremetal::ImageData idata;
+            idata.bytes.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+            idata.mime = "image/octet-stream";
+            cli_images.push_back(std::move(idata));
+            img_prefix += "<|vision_start|><|image_pad|><|vision_end|>";
+        }
+
+        std::string full_prompt = img_prefix + prompt;
         if (!raw_mode) {
             if (arch == baremetal::ModelArch::Qwen4Moe) {
-                full_prompt = "<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n<think>";
+                full_prompt = "<|im_start|>user\n" + img_prefix + prompt + "<|im_end|>\n<|im_start|>assistant\n<think>";
                 if (no_think) full_prompt += "</think>";
             } else if (chat_mode) {
-                full_prompt = "<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+                full_prompt = "<|im_start|>user\n" + img_prefix + prompt + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
             }
         }
         auto ids = eng->tokenizer().encode(full_prompt);
 
         for (int run = 0; run < bench_runs; ++run) {
             bool do_print = (!quiet && run == bench_runs - 1);
-            auto r = run_once(*eng, info, ids, max_tokens, do_print);
+            auto r = run_once(*eng, info, ids, max_tokens, do_print, cli_images);
             double pp_tps = (r.prefill_ms > 0.0) ? (r.prompt_tokens * 1000.0 / r.prefill_ms) : 0.0;
             double tg_tps = (r.ss.generated_tokens > 0 && r.decode_ms > 0.0)
                             ? (r.ss.generated_tokens * 1000.0 / r.decode_ms) : 0.0;

@@ -83,6 +83,65 @@ static inline std::string json_dump(const JsonValue& v) {
     return "null";
 }
 
+static inline std::vector<uint8_t> base64_decode(const std::string& in) {
+    static const int8_t T[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
+    std::vector<uint8_t> out;
+    out.reserve((in.size() * 3) / 4);
+    int val = 0, valb = -8;
+    for (unsigned char c : in) {
+        if (c == '=') break;
+        int8_t d = T[c];
+        if (d == -1) continue;
+        val = (val << 6) + d;
+        valb += 6;
+        if (valb >= 0) {
+            out.push_back((uint8_t)((val >> valb) & 0xFF));
+            valb -= 8;
+        }
+    }
+    return out;
+}
+
+static inline bool decode_image_source(const std::string& url, ImageData& out) {
+    if (url.rfind("data:", 0) == 0) {
+        size_t comma = url.find(',');
+        if (comma == std::string::npos) return false;
+        std::string meta = url.substr(5, comma - 5);
+        size_t semi = meta.find(';');
+        out.mime = (semi == std::string::npos) ? meta : meta.substr(0, semi);
+        out.bytes = base64_decode(url.substr(comma + 1));
+        return !out.bytes.empty();
+    }
+    std::string fpath;
+    if (url.rfind("file://", 0) == 0) fpath = url.substr(7);
+    else if (!url.empty() && url[0] == '/') fpath = url;
+    if (!fpath.empty()) {
+        std::ifstream f(fpath, std::ios::binary);
+        if (!f) return false;
+        out.bytes.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        out.mime = "image/octet-stream";
+        return !out.bytes.empty();
+    }
+    return false;
+}
+
 static inline std::string trim_ws(const std::string& s) {
     size_t a = 0, b = s.size();
     while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r')) ++a;
@@ -311,7 +370,7 @@ class HttpServer {
         char buf[2048];
         snprintf(buf, sizeof(buf),
                  "{\"status\":\"%s\",\"stage\":\"%s\",\"busy\":%s,\"engine\":\"baremetal\","
-                 "\"arch\":\"%s\",\"arch_label\":\"%s\",\"spec_mode\":\"%s\","
+                 "\"arch\":\"%s\",\"arch_label\":\"%s\",\"spec_mode\":\"%s\",\"supports_vision\":%s,"
                  "\"model\":\"%s\",\"model_path\":\"%s\",\"core_gb\":%.2f,\"max_ctx\":%d,"
                  "\"residency_active\":%s,\"residency_gb\":%.2f,\"prefill_bound_ms\":%d,"
                  "\"load_ms\":%.0f,\"warm_ms\":%.0f,"
@@ -319,6 +378,7 @@ class HttpServer {
                  "\"last_metrics\":{\"prefill_tok_s\":%.1f,\"decode_tok_s\":%.2f,\"avg_tok_round\":%.2f}}",
                  st_str, json_escape(stage).c_str(), busy_.load() ? "true" : "false",
                  arch_name(arch_), arch_label(arch_), json_escape(spec_mode).c_str(),
+                 live_info.supports_vision ? "true" : "false",
                  json_escape(model_name_).c_str(), json_escape(cfg_.load.model_dir).c_str(),
                  core_gb, cfg_.load.max_ctx,
                  res_act ? "true" : "false", res_gb, cfg_.load.prefill_bound_ms,
@@ -334,14 +394,50 @@ class HttpServer {
         send_json(fd, 200, "OK", body);
     }
 
-    static std::string extract_content(const JsonValue& m) {
+    static std::string extract_content(const JsonValue& m, std::vector<ImageData>* images_out = nullptr) {
         if (!m.contains("content") || m["content"].is_null()) return "";
         if (m["content"].is_str()) return m["content"].as_str();
         if (m["content"].is_arr()) {
             std::string out;
             for (const auto& part : m["content"].arr) {
-                if (part.is_str()) out += part.as_str();
-                else if (part.contains("text") && part["text"].is_str()) out += part["text"].as_str();
+                if (part.is_str()) {
+                    out += part.as_str();
+                } else if (part.is_obj()) {
+                    std::string ptype = (part.contains("type") && part["type"].is_str()) ? part["type"].as_str() : "";
+                    if (ptype == "image_url" && images_out) {
+                        std::string url;
+                        if (part.contains("image_url")) {
+                            const auto& iu = part["image_url"];
+                            if (iu.is_str()) url = iu.as_str();
+                            else if (iu.is_obj() && iu.contains("url") && iu["url"].is_str()) url = iu["url"].as_str();
+                        }
+                        ImageData img;
+                        if (!url.empty() && decode_image_source(url, img)) {
+                            images_out->push_back(std::move(img));
+                            out += "<|vision_start|><|image_pad|><|vision_end|>";
+                        }
+                    } else if (ptype == "image" && images_out) {
+                        std::string b64, mime = "image/png";
+                        if (part.contains("data") && part["data"].is_str()) {
+                            b64 = part["data"].as_str();
+                            if (part.contains("mimeType") && part["mimeType"].is_str()) mime = part["mimeType"].as_str();
+                        } else if (part.contains("source") && part["source"].is_obj() && part["source"].contains("data") && part["source"]["data"].is_str()) {
+                            b64 = part["source"]["data"].as_str();
+                            if (part["source"].contains("media_type") && part["source"]["media_type"].is_str()) mime = part["source"]["media_type"].as_str();
+                        }
+                        if (!b64.empty()) {
+                            ImageData img;
+                            img.mime = mime;
+                            img.bytes = base64_decode(b64);
+                            if (!img.bytes.empty()) {
+                                images_out->push_back(std::move(img));
+                                out += "<|vision_start|><|image_pad|><|vision_end|>";
+                            }
+                        }
+                    } else if (part.contains("text") && part["text"].is_str()) {
+                        out += part["text"].as_str();
+                    }
+                }
             }
             return out;
         }
@@ -365,7 +461,8 @@ class HttpServer {
 
     // Faithful Qwen4-35B-A3B chat_template.jinja renderer
     static std::string build_qwen4_chat_prompt(const JsonValue& req, const std::string& effort,
-                                               size_t& out_sys_end_len, size_t& out_turn_end_len) {
+                                               size_t& out_sys_end_len, size_t& out_turn_end_len,
+                                               std::vector<ImageData>& images_out) {
         out_sys_end_len = 0;
         out_turn_end_len = 0;
 
@@ -415,7 +512,7 @@ class HttpServer {
             if (role == "developer") role = "system";
 
             if (role == "system" || role == "user") {
-                prompt += "<|im_start|>" + role + "\n" + extract_content(m) + "<|im_end|>\n";
+                prompt += "<|im_start|>" + role + "\n" + extract_content(m, &images_out) + "<|im_end|>\n";
             } else if (role == "assistant") {
                 std::string rc;
                 if (m.contains("reasoning_content") && m["reasoning_content"].is_str()) {
@@ -450,7 +547,7 @@ class HttpServer {
                 }
                 prompt += "<|im_end|>\n";
             } else if (role == "tool") {
-                prompt += "<|im_start|>tool\n" + extract_content(m) + "\n<|im_end|>\n";
+                prompt += "<|im_start|>tool\n" + extract_content(m, &images_out) + "\n<|im_end|>\n";
             }
         }
         out_turn_end_len = prompt.size();
@@ -662,8 +759,9 @@ class HttpServer {
         const QwenTokenizer& tok = engine_->tokenizer();
 
         size_t sys_end_len = 0, turn_end_len = 0;
+        std::vector<ImageData> images;
         std::string full_prompt = (arch_ == ModelArch::Qwen4Moe)
-            ? build_qwen4_chat_prompt(req, effort, sys_end_len, turn_end_len)
+            ? build_qwen4_chat_prompt(req, effort, sys_end_len, turn_end_len, images)
             : build_flash_next_chat_prompt(req, enable_thinking, effort, sys_end_len, turn_end_len);
 
         auto ids = tok.encode(full_prompt);
@@ -711,11 +809,14 @@ class HttpServer {
         }
 
         auto tp0 = Clock::now();
-        PrefillResult pf = engine_->prefill_cached(ids, checkpoint_hints, sampling);
+        PrefillResult pf = (!images.empty() && info_.supports_vision)
+            ? engine_->prefill_multimodal(ids, images, sampling)
+            : engine_->prefill_cached(ids, checkpoint_hints, sampling);
         int32_t cur_tok = pf.first_token;
         auto tp1 = Clock::now();
-        double prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+        double prefill_ms = (pf.prefill_ms > 0.0) ? pf.prefill_ms : std::chrono::duration<double, std::milli>(tp1 - tp0).count();
         double ttft_ms = std::chrono::duration<double, std::milli>(tp1 - req_t0).count();
+        size_t effective_prompt_tokens = (pf.expanded_prompt_tokens > 0) ? (size_t)pf.expanded_prompt_tokens : ids.size();
 
         enum ParseState { IN_THINK, AFTER_THINK_WS, IN_CONTENT, IN_TOOL_CALL };
         ParseState pstate = enable_thinking ? IN_THINK : IN_CONTENT;
@@ -905,16 +1006,18 @@ class HttpServer {
             last_spec_al_     = avg_tok_round;
         }
 
-        char metrics_json[640];
+        char metrics_json[768];
         snprintf(metrics_json, sizeof(metrics_json),
                  "{\"arch\":\"%s\",\"spec_mode\":\"%s\","
                  "\"prefill_tokens\":%zu,\"cached_tokens\":%d,\"computed_tokens\":%d,\"completion_tokens\":%d,"
+                 "\"vision_images\":%zu,\"vision_ms\":%.1f,"
                  "\"prefill_ms\":%.1f,\"decode_ms\":%.1f,\"ttft_ms\":%.1f,"
                  "\"prefill_tok_s\":%.1f,\"decode_tok_s\":%.2f,\"avg_tok_round\":%.2f,"
                  "\"spec_rounds\":%d,\"spec_drafted\":%d,\"spec_accepted\":%d,"
                  "\"aux_cpu_ms\":%.2f,\"aux_hits\":%llu,\"aux_misses\":%llu}",
                  arch_name(arch_), json_escape(info_.spec_mode).c_str(),
-                 ids.size(), pf.cached_tokens, pf.computed_tokens, emitted_tokens,
+                 effective_prompt_tokens, pf.cached_tokens, pf.computed_tokens, emitted_tokens,
+                 images.size(), pf.vision_ms,
                  prefill_ms, decode_ms, ttft_ms, prefill_tps, decode_tps, avg_tok_round,
                  ss.spec_rounds, ss.spec_drafted, ss.spec_accepted,
                  pf.aux_ms + ss.aux_ms,
@@ -924,9 +1027,9 @@ class HttpServer {
             ? "tool_calls"
             : ((!hit_stop && emitted_tokens >= max_tokens) ? "length" : "stop");
 
-        fprintf(stderr, "[baremetal/%s] %zu prompt (%d cached, %d new) -> %d gen (%zu tools) | pp %.1f tok/s (%.0f ms) | tg %.2f tok/s (AL=%.2f)\n",
-                arch_name(arch_), ids.size(), pf.cached_tokens, pf.computed_tokens, emitted_tokens, parsed_tools.size(),
-                prefill_tps, prefill_ms, decode_tps, avg_tok_round);
+        fprintf(stderr, "[baremetal/%s] %zu prompt (%d cached, %d new, %zu img/%.0fms) -> %d gen (%zu tools) | pp %.1f tok/s (%.0f ms) | tg %.2f tok/s (AL=%.2f)\n",
+                arch_name(arch_), effective_prompt_tokens, pf.cached_tokens, pf.computed_tokens, images.size(), pf.vision_ms,
+                emitted_tokens, parsed_tools.size(), prefill_tps, prefill_ms, decode_tps, avg_tok_round);
         fflush(stderr);
 
         if (stream) {
@@ -934,10 +1037,10 @@ class HttpServer {
                 std::string fin = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
                                   std::to_string(created_ts) + ",\"model\":\"" + json_escape(model_name_) +
                                   "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + finish_reason + "\"}],"
-                                  "\"usage\":{\"prompt_tokens\":" + std::to_string(ids.size()) +
+                                  "\"usage\":{\"prompt_tokens\":" + std::to_string(effective_prompt_tokens) +
                                   ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(pf.cached_tokens) +
                                   "},\"completion_tokens\":" + std::to_string(emitted_tokens) +
-                                  ",\"total_tokens\":" + std::to_string(ids.size() + emitted_tokens) +
+                                  ",\"total_tokens\":" + std::to_string(effective_prompt_tokens + emitted_tokens) +
                                   "},\"baremetal_metrics\":" + metrics_json + "}\n\n"
                                   "data: [DONE]\n\n";
                 send_str(fd, fin);
@@ -963,10 +1066,10 @@ class HttpServer {
                                std::to_string(created_ts) + ",\"model\":\"" + json_escape(model_name_) +
                                "\",\"choices\":[{\"index\":0,\"message\":" + msg_json +
                                ",\"finish_reason\":\"" + finish_reason + "\"}],"
-                               "\"usage\":{\"prompt_tokens\":" + std::to_string(ids.size()) +
+                               "\"usage\":{\"prompt_tokens\":" + std::to_string(effective_prompt_tokens) +
                                ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(pf.cached_tokens) +
                                "},\"completion_tokens\":" + std::to_string(emitted_tokens) +
-                               ",\"total_tokens\":" + std::to_string(ids.size() + emitted_tokens) +
+                               ",\"total_tokens\":" + std::to_string(effective_prompt_tokens + emitted_tokens) +
                                "},\"baremetal_metrics\":" + metrics_json + "}";
             send_json(fd, 200, "OK", resp);
         }
@@ -1110,7 +1213,7 @@ class HttpServer {
                 }
             }
             if (header_end != std::string::npos && raw.size() >= header_end + 4 + content_length) break;
-            if (raw.size() > 32 * 1024 * 1024) break;
+            if (raw.size() > 64 * 1024 * 1024) break;
         }
 
         if (header_end == std::string::npos) {

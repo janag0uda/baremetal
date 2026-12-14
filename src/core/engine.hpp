@@ -35,6 +35,14 @@ public:
                                          const std::vector<int>& checkpoint_hints = {},
                                          const SamplingParams& sampling = {}) = 0;
 
+    // Multimodal prompt prefill (text tokens containing <|image_pad|> placeholders + raw image bytes).
+    virtual PrefillResult prefill_multimodal(const std::vector<int32_t>& tokens,
+                                             const std::vector<ImageData>& images,
+                                             const SamplingParams& sampling = {}) {
+        (void)images;
+        return prefill_cached(tokens, {}, sampling);
+    }
+
     // Generate up to `max_new_tokens` tokens starting from `first_token` (the token returned by prefill).
     // Calls `on_token(tok)` for each newly generated token (not for `first_token`); return false to stop early.
     // `mtp_k_override`: >= 0 overrides Flash-Next's default MTP depth; < 0 uses loaded default.

@@ -39,6 +39,44 @@ kernel void embed_tile_hc_batch_q8(
     for (uint s = 0; s < 4; ++s) hc_out[base + s * D + d] = val;
 }
 
+// 1b. Multimodal batched embedding -> 4-stream HC [M, 8192] (replaces <|image_pad|> slots with ViT embeddings)
+kernel void embed_tile_hc_batch_mm_q8(
+    device const uint*   W       [[buffer(0)]],
+    device const ushort* S       [[buffer(1)]],
+    device const ushort* B       [[buffer(2)]],
+    device const uint*   tok_ids [[buffer(3)]],
+    device float*        hc_out  [[buffer(4)]],
+    device const float*  vis_emb [[buffer(5)]], // [N_vis, D]
+    device const int*    vis_idx [[buffer(6)]], // [M]: -1 -> text token, >=0 -> vis_emb row
+    constant uint&       D       [[buffer(7)]],
+    constant uint&       M       [[buffer(8)]],
+    uint2 gid                    [[thread_position_in_grid]])
+{
+    uint d = gid.x, m = gid.y;
+    if (d >= D || m >= M) return;
+    int vidx = vis_idx[m];
+    float val;
+    if (vidx >= 0) {
+        val = vis_emb[uint64_t(vidx) * D + d];
+    } else {
+        uint tok_id = tok_ids[m];
+        uint g = d >> 6, word_idx = d >> 2, byt = d & 3;
+        uint packed = W[uint64_t(tok_id) * (D >> 2) + word_idx];
+        val = float((packed >> (8 * byt)) & 0xFFu) * bf16_to_f32(S[uint64_t(tok_id) * (D >> 6) + g])
+            + bf16_to_f32(B[uint64_t(tok_id) * (D >> 6) + g]);
+    }
+    uint64_t base = uint64_t(m) * (4 * D);
+    for (uint s = 0; s < 4; ++s) hc_out[base + s * D + d] = val;
+}
+
+// Interleaved 3D M-RoPE helper (Qwen4 mrope_section = [11, 11, 10] across 32 rotary pairs)
+static inline float qwen4_mrope_pos(uint i, int4 p3) {
+    uint r = i % 3;
+    if (r == 1 && i < 33) return float(p3.y); // H: 1,4,7,...,31
+    if (r == 2 && i < 30) return float(p3.z); // W: 2,5,8,...,29
+    return float(p3.x);                       // T: 0,3,6,...,30
+}
+
 // 2. Batched HC Norm: grid = (4, M, 1), 256 threads/TG
 kernel void hc_norm_batch(
     device const float*  hc_in    [[buffer(0)]],
@@ -569,17 +607,20 @@ kernel void deltanet_prefill_norm_gate(
 
 // 7. Batched Full Attention + QSA Indexer (16 Q heads, 2 KV heads)
 kernel void attn_prep_q_batch(
-    device const float*  q_raw    [[buffer(0)]], // [M, 8192]
-    device const ushort* q_norm   [[buffer(1)]],
-    device float*        q_out    [[buffer(2)]], // [M, 4096]
-    device float*        gate_out [[buffer(3)]], // [M, 4096]
-    constant uint&       pos0     [[buffer(4)]],
-    constant float&      theta    [[buffer(5)]],
-    constant float&      eps      [[buffer(6)]],
-    uint2 tg_id                   [[threadgroup_position_in_grid]], // (16, M)
-    uint2 tid2                    [[thread_position_in_threadgroup]],
-    uint sg_id                    [[simdgroup_index_in_threadgroup]],
-    uint lid                      [[thread_index_in_simdgroup]])
+    device const float*  q_raw      [[buffer(0)]], // [M, 8192]
+    device const ushort* q_norm     [[buffer(1)]],
+    device float*        q_out      [[buffer(2)]], // [M, 4096]
+    device float*        gate_out   [[buffer(3)]], // [M, 4096]
+    constant uint&       pos0       [[buffer(4)]],
+    constant float&      theta      [[buffer(5)]],
+    constant float&      eps        [[buffer(6)]],
+    device const int4*   pos3d      [[buffer(7)]],
+    constant uint&       use_mrope  [[buffer(8)]],
+    constant int&        rope_delta [[buffer(9)]],
+    uint2 tg_id                     [[threadgroup_position_in_grid]], // (16, M)
+    uint2 tid2                      [[thread_position_in_threadgroup]],
+    uint sg_id                      [[simdgroup_index_in_threadgroup]],
+    uint lid                        [[thread_index_in_simdgroup]])
 {
     uint tid = tid2.x, h = tg_id.x, m = tg_id.y;
     uint pos = pos0 + m;
@@ -605,30 +646,35 @@ kernel void attn_prep_q_batch(
 
     float out_v = s_q[tid];
     if (tid < 32) {
-        float ang = float(pos) / pow(theta, float(2 * tid) / 64.0f);
+        float rp = (use_mrope != 0u) ? qwen4_mrope_pos(tid, pos3d[m]) : float(int(pos) + rope_delta);
+        float ang = rp / pow(theta, float(2 * tid) / 64.0f);
         out_v = s_q[tid] * cos(ang) - s_q[tid + 32] * sin(ang);
     } else if (tid < 64) {
         uint i = tid - 32;
-        float ang = float(pos) / pow(theta, float(2 * i) / 64.0f);
+        float rp = (use_mrope != 0u) ? qwen4_mrope_pos(i, pos3d[m]) : float(int(pos) + rope_delta);
+        float ang = rp / pow(theta, float(2 * i) / 64.0f);
         out_v = s_q[tid] * cos(ang) + s_q[i] * sin(ang);
     }
     q_out[obase + tid] = out_v;
 }
 
 kernel void attn_prep_kv_batch(
-    device const float*  k_raw   [[buffer(0)]], // [M, 512]
-    device const float*  v_raw   [[buffer(1)]], // [M, 512]
-    device const ushort* k_norm  [[buffer(2)]],
-    device half*         k_cache [[buffer(3)]],
-    device half*         v_cache [[buffer(4)]],
-    constant uint&       pos0    [[buffer(5)]],
-    constant uint&       max_seq [[buffer(6)]],
-    constant float&      theta   [[buffer(7)]],
-    constant float&      eps     [[buffer(8)]],
-    uint2 tg_id                  [[threadgroup_position_in_grid]], // (2, M)
-    uint2 tid2                   [[thread_position_in_threadgroup]],
-    uint sg_id                   [[simdgroup_index_in_threadgroup]],
-    uint lid                     [[thread_index_in_simdgroup]])
+    device const float*  k_raw      [[buffer(0)]], // [M, 512]
+    device const float*  v_raw      [[buffer(1)]], // [M, 512]
+    device const ushort* k_norm     [[buffer(2)]],
+    device half*         k_cache    [[buffer(3)]],
+    device half*         v_cache    [[buffer(4)]],
+    constant uint&       pos0       [[buffer(5)]],
+    constant uint&       max_seq    [[buffer(6)]],
+    constant float&      theta      [[buffer(7)]],
+    constant float&      eps        [[buffer(8)]],
+    device const int4*   pos3d      [[buffer(9)]],
+    constant uint&       use_mrope  [[buffer(10)]],
+    constant int&        rope_delta [[buffer(11)]],
+    uint2 tg_id                     [[threadgroup_position_in_grid]], // (2, M)
+    uint2 tid2                      [[thread_position_in_threadgroup]],
+    uint sg_id                      [[simdgroup_index_in_threadgroup]],
+    uint lid                        [[thread_index_in_simdgroup]])
 {
     uint tid = tid2.x, h = tg_id.x, m = tg_id.y;
     uint pos = pos0 + m;
@@ -650,11 +696,13 @@ kernel void attn_prep_kv_batch(
 
     float out_k = s_k[tid];
     if (tid < 32) {
-        float ang = float(pos) / pow(theta, float(2 * tid) / 64.0f);
+        float rp = (use_mrope != 0u) ? qwen4_mrope_pos(tid, pos3d[m]) : float(int(pos) + rope_delta);
+        float ang = rp / pow(theta, float(2 * tid) / 64.0f);
         out_k = s_k[tid] * cos(ang) - s_k[tid + 32] * sin(ang);
     } else if (tid < 64) {
         uint i = tid - 32;
-        float ang = float(pos) / pow(theta, float(2 * i) / 64.0f);
+        float rp = (use_mrope != 0u) ? qwen4_mrope_pos(i, pos3d[m]) : float(int(pos) + rope_delta);
+        float ang = rp / pow(theta, float(2 * i) / 64.0f);
         out_k = s_k[tid] * cos(ang) + s_k[i] * sin(ang);
     }
     uint64_t dst = (uint64_t(h) * max_seq + pos) * 256 + tid;
@@ -673,6 +721,9 @@ kernel void qsa_indexer_batch(
     constant uint&       M           [[buffer(7)]],
     constant float&      theta       [[buffer(8)]],
     constant float&      eps         [[buffer(9)]],
+    device const int4*   pos3d       [[buffer(10)]],
+    constant uint&       use_mrope   [[buffer(11)]],
+    constant int&        rope_delta  [[buffer(12)]],
     uint2 tg_id                      [[threadgroup_position_in_grid]], // (5, M)
     uint2 tid2                       [[thread_position_in_threadgroup]],
     uint sg_id                       [[simdgroup_index_in_threadgroup]],
@@ -697,11 +748,13 @@ kernel void qsa_indexer_batch(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float ov = s_buf[tid];
         if (tid < 32) {
-            float ang = float(pos) / pow(theta, float(2 * tid) / 64.0f);
+            float rp = (use_mrope != 0u) ? qwen4_mrope_pos(tid, pos3d[m]) : float(int(pos) + rope_delta);
+            float ang = rp / pow(theta, float(2 * tid) / 64.0f);
             ov = s_buf[tid] * cos(ang) - s_buf[tid + 32] * sin(ang);
         } else if (tid < 64) {
             uint i = tid - 32;
-            float ang = float(pos) / pow(theta, float(2 * i) / 64.0f);
+            float rp = (use_mrope != 0u) ? qwen4_mrope_pos(i, pos3d[m]) : float(int(pos) + rope_delta);
+            float ang = rp / pow(theta, float(2 * i) / 64.0f);
             ov = s_buf[tid] * cos(ang) + s_buf[i] * sin(ang);
         }
         iq_out[uint64_t(m) * 512 + h * 128 + tid] = ov;
@@ -718,6 +771,7 @@ kernel void qsa_compress_blocks_batch(
     constant uint&       blk0        [[buffer(3)]],
     constant float&      theta       [[buffer(4)]],
     constant float&      eps         [[buffer(5)]],
+    constant int&        rope_delta  [[buffer(6)]],
     uint tg_id                       [[threadgroup_position_in_grid]],
     uint tid                         [[thread_position_in_threadgroup]],
     uint sg_id                       [[simdgroup_index_in_threadgroup]],
@@ -742,12 +796,13 @@ kernel void qsa_compress_blocks_batch(
     s_buf[tid] = m * sg_buf[0] * bf16_to_f32(k_norm[tid]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float ov = s_buf[tid];
+    float rb0 = float(int(b0) + rope_delta);
     if (tid < 32) {
-        float ang = float(b0) / pow(theta, float(2 * tid) / 64.0f);
+        float ang = rb0 / pow(theta, float(2 * tid) / 64.0f);
         ov = s_buf[tid] * cos(ang) - s_buf[tid + 32] * sin(ang);
     } else if (tid < 64) {
         uint i = tid - 32;
-        float ang = float(b0) / pow(theta, float(2 * i) / 64.0f);
+        float ang = rb0 / pow(theta, float(2 * i) / 64.0f);
         ov = s_buf[tid] * cos(ang) + s_buf[i] * sin(ang);
     }
     blk_k_cache[uint64_t(blk) * 128 + tid] = half(ov);
@@ -1899,21 +1954,24 @@ kernel void moe_reduce_hc_batch(
 // 10. Batched INT8 Symmetric KV Cache Variants
 // ============================================================================
 kernel void attn_prep_kv_batch_i8(
-    device const float*  k_raw   [[buffer(0)]], // [M, 512]
-    device const float*  v_raw   [[buffer(1)]], // [M, 512]
-    device const ushort* k_norm  [[buffer(2)]],
-    device char*         k_cache [[buffer(3)]],
-    device char*         v_cache [[buffer(4)]],
-    device half*         k_scale [[buffer(5)]],
-    device half*         v_scale [[buffer(6)]],
-    constant uint&       pos0    [[buffer(7)]],
-    constant uint&       max_seq [[buffer(8)]],
-    constant float&      theta   [[buffer(9)]],
-    constant float&      eps     [[buffer(10)]],
-    uint2 tg_id                  [[threadgroup_position_in_grid]], // (2, M)
-    uint2 tid2                   [[thread_position_in_threadgroup]],
-    uint sg_id                   [[simdgroup_index_in_threadgroup]],
-    uint lid                     [[thread_index_in_simdgroup]])
+    device const float*  k_raw      [[buffer(0)]], // [M, 512]
+    device const float*  v_raw      [[buffer(1)]], // [M, 512]
+    device const ushort* k_norm     [[buffer(2)]],
+    device char*         k_cache    [[buffer(3)]],
+    device char*         v_cache    [[buffer(4)]],
+    device half*         k_scale    [[buffer(5)]],
+    device half*         v_scale    [[buffer(6)]],
+    constant uint&       pos0       [[buffer(7)]],
+    constant uint&       max_seq    [[buffer(8)]],
+    constant float&      theta      [[buffer(9)]],
+    constant float&      eps        [[buffer(10)]],
+    device const int4*   pos3d      [[buffer(11)]],
+    constant uint&       use_mrope  [[buffer(12)]],
+    constant int&        rope_delta [[buffer(13)]],
+    uint2 tg_id                     [[threadgroup_position_in_grid]], // (2, M)
+    uint2 tid2                      [[thread_position_in_threadgroup]],
+    uint sg_id                      [[simdgroup_index_in_threadgroup]],
+    uint lid                        [[thread_index_in_simdgroup]])
 {
     uint tid = tid2.x, h = tg_id.x, m = tg_id.y;
     uint pos = pos0 + m;
@@ -1936,11 +1994,13 @@ kernel void attn_prep_kv_batch_i8(
 
     float out_k = s_k[tid];
     if (tid < 32) {
-        float ang = float(pos) / pow(theta, float(2 * tid) / 64.0f);
+        float rp = (use_mrope != 0u) ? qwen4_mrope_pos(tid, pos3d[m]) : float(int(pos) + rope_delta);
+        float ang = rp / pow(theta, float(2 * tid) / 64.0f);
         out_k = s_k[tid] * cos(ang) - s_k[tid + 32] * sin(ang);
     } else if (tid < 64) {
         uint i = tid - 32;
-        float ang = float(pos) / pow(theta, float(2 * i) / 64.0f);
+        float rp = (use_mrope != 0u) ? qwen4_mrope_pos(i, pos3d[m]) : float(int(pos) + rope_delta);
+        float ang = rp / pow(theta, float(2 * i) / 64.0f);
         out_k = s_k[tid] * cos(ang) + s_k[i] * sin(ang);
     }
 

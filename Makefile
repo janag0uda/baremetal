@@ -1,13 +1,14 @@
 CXX      := clang++
 OBJCXX   := clang++
 CXXFLAGS := -std=c++20 -O3 -ffast-math -mcpu=apple-m1 -fobjc-arc -Wall -Wno-unused-function -Isrc
-LDFLAGS  := -framework Metal -framework Foundation
+LDFLAGS  := -framework Metal -framework Foundation -framework ImageIO -framework CoreGraphics
 
 TARGET   := baremetal
 TEST_BIN := test_kernels
 
 SRCS := src/main.mm \
         src/models/qwen4/weights.mm \
+        src/models/qwen4/vision.mm \
         src/models/qwen4/engine.mm \
         src/models/flash_next/weights.mm \
         src/models/flash_next/engine.mm
@@ -21,6 +22,7 @@ HDRS := src/core/types.hpp \
         src/models/qwen4/weights.hpp \
         src/models/qwen4/ple_streamer.hpp \
         src/models/qwen4/dflash2.hpp \
+        src/models/qwen4/vision.hpp \
         src/models/qwen4/engine.hpp \
         src/models/flash_next/weights.hpp \
         src/models/flash_next/engram.hpp \

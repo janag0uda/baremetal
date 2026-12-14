@@ -11,6 +11,7 @@ namespace baremetal::qwen4 {
 
 using baremetal::SamplingParams;
 using baremetal::PrefillResult;
+using baremetal::ImageData;
 using baremetal::QwenTokenizer;
 
 struct BenchProfile {
@@ -61,12 +62,17 @@ public:
     int current_pos() const;
     int max_ctx() const;
     bool has_dflash() const;
+    bool supports_vision() const;
 
     int32_t prefill(const std::vector<int32_t>& tokens, double* prefill_ms_out = nullptr, double* ple_ms_out = nullptr);
 
     PrefillResult prefill_cached(const std::vector<int32_t>& tokens,
                                  const std::vector<int>& checkpoint_hints = {},
                                  const SamplingParams& sampling = {});
+
+    PrefillResult prefill_multimodal(const std::vector<int32_t>& tokens,
+                                     const std::vector<ImageData>& images,
+                                     const SamplingParams& sampling = {});
 
     int32_t decode_step(int32_t tok_id, double* ple_ms_out = nullptr, const SamplingParams& sampling = {});
 

@@ -741,6 +741,7 @@ kernel void attn_prep_all_m1(
     constant uint&       max_seq     [[buffer(16)]],
     constant float&      theta       [[buffer(17)]],
     constant float&      eps         [[buffer(18)]],
+    constant int&        rope_delta  [[buffer(19)]],
     uint tg_id                       [[threadgroup_position_in_grid]],
     uint tid                         [[thread_position_in_threadgroup]],
     uint sg_id                       [[simdgroup_index_in_threadgroup]],
@@ -764,12 +765,13 @@ kernel void attn_prep_all_m1(
         s_buf[tid] = qv * sg_buf[0] * bf16_to_f32(q_norm[tid]);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float ov = s_buf[tid];
+        float rpos = float(int(pos) + rope_delta);
         if (tid < 32) {
-            float ang = float(pos) / pow(theta, float(2 * tid) / 64.0f);
+            float ang = rpos / pow(theta, float(2 * tid) / 64.0f);
             ov = s_buf[tid] * cos(ang) - s_buf[tid + 32] * sin(ang);
         } else if (tid < 64) {
             uint i = tid - 32;
-            float ang = float(pos) / pow(theta, float(2 * i) / 64.0f);
+            float ang = rpos / pow(theta, float(2 * i) / 64.0f);
             ov = s_buf[tid] * cos(ang) + s_buf[i] * sin(ang);
         }
         q_out[h * 256 + tid] = ov;
@@ -787,12 +789,13 @@ kernel void attn_prep_all_m1(
         s_buf[tid] = kv * sg_buf[0] * bf16_to_f32(k_norm[tid]);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float ov = s_buf[tid];
+        float rpos = float(int(pos) + rope_delta);
         if (tid < 32) {
-            float ang = float(pos) / pow(theta, float(2 * tid) / 64.0f);
+            float ang = rpos / pow(theta, float(2 * tid) / 64.0f);
             ov = s_buf[tid] * cos(ang) - s_buf[tid + 32] * sin(ang);
         } else if (tid < 64) {
             uint i = tid - 32;
-            float ang = float(pos) / pow(theta, float(2 * i) / 64.0f);
+            float ang = rpos / pow(theta, float(2 * i) / 64.0f);
             ov = s_buf[tid] * cos(ang) + s_buf[i] * sin(ang);
         }
         uint64_t dst = (uint64_t(h) * max_seq + pos) * 256 + tid;
@@ -814,12 +817,13 @@ kernel void attn_prep_all_m1(
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid < 128) {
                 float ov = s_buf[tid];
+                float rpos = float(int(pos) + rope_delta);
                 if (tid < 32) {
-                    float ang = float(pos) / pow(theta, float(2 * tid) / 64.0f);
+                    float ang = rpos / pow(theta, float(2 * tid) / 64.0f);
                     ov = s_buf[tid] * cos(ang) - s_buf[tid + 32] * sin(ang);
                 } else if (tid < 64) {
                     uint i = tid - 32;
-                    float ang = float(pos) / pow(theta, float(2 * i) / 64.0f);
+                    float ang = rpos / pow(theta, float(2 * i) / 64.0f);
                     ov = s_buf[tid] * cos(ang) + s_buf[i] * sin(ang);
                 }
                 iq_out[qsa_id * 128 + tid] = ov;
@@ -848,12 +852,13 @@ kernel void attn_prep_all_m1(
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (tid < 128) {
                     float ov = s_buf[tid];
+                    float rb0 = float(int(b0) + rope_delta);
                     if (tid < 32) {
-                        float ang = float(b0) / pow(theta, float(2 * tid) / 64.0f);
+                        float ang = rb0 / pow(theta, float(2 * tid) / 64.0f);
                         ov = s_buf[tid] * cos(ang) - s_buf[tid + 32] * sin(ang);
                     } else if (tid < 64) {
                         uint i = tid - 32;
-                        float ang = float(b0) / pow(theta, float(2 * i) / 64.0f);
+                        float ang = rb0 / pow(theta, float(2 * i) / 64.0f);
                         ov = s_buf[tid] * cos(ang) + s_buf[i] * sin(ang);
                     }
                     blk_k_cache[uint64_t(blk) * 128 + tid] = half(ov);
@@ -1812,6 +1817,7 @@ kernel void attn_prep_all_m1_i8(
     constant uint&       max_seq     [[buffer(18)]],
     constant float&      theta       [[buffer(19)]],
     constant float&      eps         [[buffer(20)]],
+    constant int&        rope_delta  [[buffer(21)]],
     uint tg_id                       [[threadgroup_position_in_grid]],
     uint tid                         [[thread_position_in_threadgroup]],
     uint sg_id                       [[simdgroup_index_in_threadgroup]],
@@ -1836,12 +1842,13 @@ kernel void attn_prep_all_m1_i8(
         s_buf[tid] = qv * sg_buf[0] * bf16_to_f32(q_norm[tid]);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float ov = s_buf[tid];
+        float rpos = float(int(pos) + rope_delta);
         if (tid < 32) {
-            float ang = float(pos) / pow(theta, float(2 * tid) / 64.0f);
+            float ang = rpos / pow(theta, float(2 * tid) / 64.0f);
             ov = s_buf[tid] * cos(ang) - s_buf[tid + 32] * sin(ang);
         } else if (tid < 64) {
             uint i = tid - 32;
-            float ang = float(pos) / pow(theta, float(2 * i) / 64.0f);
+            float ang = rpos / pow(theta, float(2 * i) / 64.0f);
             ov = s_buf[tid] * cos(ang) + s_buf[i] * sin(ang);
         }
         q_out[h * 256 + tid] = ov;
@@ -1860,12 +1867,13 @@ kernel void attn_prep_all_m1_i8(
         s_buf[tid] = kv * sg_buf[0] * bf16_to_f32(k_norm[tid]);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float ov = s_buf[tid];
+        float rpos = float(int(pos) + rope_delta);
         if (tid < 32) {
-            float ang = float(pos) / pow(theta, float(2 * tid) / 64.0f);
+            float ang = rpos / pow(theta, float(2 * tid) / 64.0f);
             ov = s_buf[tid] * cos(ang) - s_buf[tid + 32] * sin(ang);
         } else if (tid < 64) {
             uint i = tid - 32;
-            float ang = float(pos) / pow(theta, float(2 * i) / 64.0f);
+            float ang = rpos / pow(theta, float(2 * i) / 64.0f);
             ov = s_buf[tid] * cos(ang) + s_buf[i] * sin(ang);
         }
         float kmx = simd_max(abs(ov));
@@ -1903,12 +1911,13 @@ kernel void attn_prep_all_m1_i8(
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid < 128) {
                 float ov = s_buf[tid];
+                float rpos = float(int(pos) + rope_delta);
                 if (tid < 32) {
-                    float ang = float(pos) / pow(theta, float(2 * tid) / 64.0f);
+                    float ang = rpos / pow(theta, float(2 * tid) / 64.0f);
                     ov = s_buf[tid] * cos(ang) - s_buf[tid + 32] * sin(ang);
                 } else if (tid < 64) {
                     uint i = tid - 32;
-                    float ang = float(pos) / pow(theta, float(2 * i) / 64.0f);
+                    float ang = rpos / pow(theta, float(2 * i) / 64.0f);
                     ov = s_buf[tid] * cos(ang) + s_buf[i] * sin(ang);
                 }
                 iq_out[qsa_id * 128 + tid] = ov;
@@ -1937,12 +1946,13 @@ kernel void attn_prep_all_m1_i8(
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (tid < 128) {
                     float ov = s_buf[tid];
+                    float rb0 = float(int(b0) + rope_delta);
                     if (tid < 32) {
-                        float ang = float(b0) / pow(theta, float(2 * tid) / 64.0f);
+                        float ang = rb0 / pow(theta, float(2 * tid) / 64.0f);
                         ov = s_buf[tid] * cos(ang) - s_buf[tid + 32] * sin(ang);
                     } else if (tid < 64) {
                         uint i = tid - 32;
-                        float ang = float(b0) / pow(theta, float(2 * i) / 64.0f);
+                        float ang = rb0 / pow(theta, float(2 * i) / 64.0f);
                         ov = s_buf[tid] * cos(ang) + s_buf[i] * sin(ang);
                     }
                     blk_k_cache[uint64_t(blk) * 128 + tid] = half(ov);
