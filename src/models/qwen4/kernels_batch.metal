@@ -1617,6 +1617,252 @@ kernel void moe_routed_amx32_down_q4(
     }
 }
 
+// Q6 (bits=6, gs=64) 32-token x 64-row K=32 128T AMX MoE Gate+Up+SwiGLU for Prefill
+kernel void moe_routed_amx32_gu_q6(
+    device const float*        x       [[buffer(0)]], // [M, 2048]
+    device const ExpertTile32* tiles   [[buffer(1)]],
+    device const uint*         Wg      [[buffer(2)]], // [256, 512, 384] U32
+    device const ushort*       Sg      [[buffer(3)]], // [256, 512, 32]
+    device const ushort*       Bg      [[buffer(4)]],
+    device const uint*         Wu      [[buffer(5)]],
+    device const ushort*       Su      [[buffer(6)]],
+    device const ushort*       Bu      [[buffer(7)]],
+    device half*               moe_act [[buffer(8)]], // [M, 8, 512]
+    uint2 tg_id                        [[threadgroup_position_in_grid]],
+    uint2 tid2                         [[thread_position_in_threadgroup]],
+    uint sg_id                         [[simdgroup_index_in_threadgroup]])
+{
+    uint tid = tid2.x;
+    device const ExpertTile32& tile = tiles[tg_id.y];
+    uint eid = tile.eid;
+    uint cnt = tile.cnt;
+    uint n0  = tg_id.x * 64;
+
+    uint sg_m = sg_id >> 1;
+    uint sg_n = sg_id & 1;
+    uint m_off = sg_m * 16;
+    bool has_h0 = (m_off < cnt);
+    bool has_h1 = (m_off + 8 < cnt);
+
+    threadgroup union {
+        struct {
+            half sX[32 * 32];
+            half sWg[64 * 32];
+            half sWu[64 * 32];
+        } ab;
+        struct {
+            float sG[32 * 32];
+            float sU[32 * 32];
+        } c;
+    } smem;
+
+    simdgroup_float8x8 Cg0[4], Cg1[4], Cu0[4], Cu1[4];
+    for (uint j = 0; j < 4; ++j) {
+        Cg0[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        Cg1[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        Cu0[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        Cu1[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    uint x_tok = tid >> 2;
+    uint x_col = (tid & 3u) * 8u;
+    uint m_ld  = (x_tok < cnt) ? tile.tok[x_tok] : tile.tok[0];
+    device const float* x_row = x + uint64_t(m_ld) * 2048;
+
+    uint w_row = tid >> 1;
+    uint w_sub = tid & 1u;
+    uint w_col = w_sub * 16u;
+    uint gn    = n0 + w_row;
+    uint64_t ew_row = uint64_t(eid) * (512 * 384) + uint64_t(gn) * 384;
+    uint64_t es_row = uint64_t(eid) * (512 * 32)  + uint64_t(gn) * 32;
+
+    for (uint g = 0; g < 32; ++g) {
+        half hscg = half(bf16_to_f32(Sg[es_row + g])), hbig = half(bf16_to_f32(Bg[es_row + g]));
+        half hscu = half(bf16_to_f32(Su[es_row + g])), hbiu = half(bf16_to_f32(Bu[es_row + g]));
+        for (uint half_g = 0; half_g < 2; ++half_g) {
+            uint kb = g * 64 + half_g * 32;
+            device const float4* xs = (device const float4*)(x_row + kb + x_col);
+            threadgroup half4*   xd = (threadgroup half4*)(smem.ab.sX + x_tok * 32 + x_col);
+            xd[0] = half4(xs[0]);
+            xd[1] = half4(xs[1]);
+
+            uint wc = g * 12 + (half_g * 2 + w_sub) * 3;
+            half4 v0, v1, v2, v3;
+            device const uint* pg = Wg + ew_row + wc;
+            unpack_q6_16(pg[0], pg[1], pg[2], v0, v1, v2, v3);
+            threadgroup half4* dgw = (threadgroup half4*)(smem.ab.sWg + w_row * 32 + w_col);
+            dgw[0] = fma(v0, hscg, hbig);
+            dgw[1] = fma(v1, hscg, hbig);
+            dgw[2] = fma(v2, hscg, hbig);
+            dgw[3] = fma(v3, hscg, hbig);
+
+            device const uint* pu = Wu + ew_row + wc;
+            unpack_q6_16(pu[0], pu[1], pu[2], v0, v1, v2, v3);
+            threadgroup half4* duw = (threadgroup half4*)(smem.ab.sWu + w_row * 32 + w_col);
+            duw[0] = fma(v0, hscu, hbiu);
+            duw[1] = fma(v1, hscu, hbiu);
+            duw[2] = fma(v2, hscu, hbiu);
+            duw[3] = fma(v3, hscu, hbiu);
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (has_h0) {
+                for (uint kk = 0; kk < 32; kk += 8) {
+                    simdgroup_half8x8 A0, A1;
+                    simdgroup_load(A0, smem.ab.sX + m_off * 32 + kk, 32, ulong2(0), false);
+                    if (has_h1) simdgroup_load(A1, smem.ab.sX + (m_off + 8) * 32 + kk, 32, ulong2(0), false);
+                    for (uint j = 0; j < 4; ++j) {
+                        simdgroup_half8x8 Bgm, Bum;
+                        simdgroup_load(Bgm, smem.ab.sWg + (sg_n * 32 + j * 8) * 32 + kk, 32, ulong2(0), true);
+                        simdgroup_multiply_accumulate(Cg0[j], A0, Bgm, Cg0[j]);
+                        if (has_h1) simdgroup_multiply_accumulate(Cg1[j], A1, Bgm, Cg1[j]);
+                        simdgroup_load(Bum, smem.ab.sWu + (sg_n * 32 + j * 8) * 32 + kk, 32, ulong2(0), true);
+                        simdgroup_multiply_accumulate(Cu0[j], A0, Bum, Cu0[j]);
+                        if (has_h1) simdgroup_multiply_accumulate(Cu1[j], A1, Bum, Cu1[j]);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    uint total_out = cnt * 32u;
+    for (uint half_n = 0; half_n < 2; ++half_n) {
+        if (sg_n == half_n && has_h0) {
+            for (uint j = 0; j < 4; ++j) {
+                simdgroup_store(Cg0[j], smem.c.sG + m_off * 32 + j * 8, 32);
+                simdgroup_store(Cu0[j], smem.c.sU + m_off * 32 + j * 8, 32);
+                if (has_h1) {
+                    simdgroup_store(Cg1[j], smem.c.sG + (m_off + 8) * 32 + j * 8, 32);
+                    simdgroup_store(Cu1[j], smem.c.sU + (m_off + 8) * 32 + j * 8, 32);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint col_base = n0 + half_n * 32;
+        for (uint i = tid; i < total_out; i += 128) {
+            uint lk = i >> 5;
+            uint lr = i & 31;
+            float gv = smem.c.sG[i];
+            float act = fast_silu(gv) * smem.c.sU[i];
+            moe_act[uint64_t(tile.tok[lk]) * (8 * 512) + tile.slot[lk] * 512 + col_base + lr] = half(act);
+        }
+        if (half_n == 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// Q6 (bits=6, gs=64) 32-token x 64-row K=32 128T AMX MoE Down for Prefill
+kernel void moe_routed_amx32_down_q6(
+    device const half*         moe_act  [[buffer(0)]], // [M, 8, 512]
+    device const ExpertTile32* tiles    [[buffer(1)]],
+    device const float*        top_w    [[buffer(2)]], // [M, 8]
+    device const uint*         Wd       [[buffer(3)]], // [256, 2048, 96]
+    device const ushort*       Sd       [[buffer(4)]], // [256, 2048, 8]
+    device const ushort*       Bd       [[buffer(5)]],
+    device float*              slot_out [[buffer(6)]], // [M, 8, 2048]
+    uint2 tg_id                         [[threadgroup_position_in_grid]],
+    uint2 tid2                          [[thread_position_in_threadgroup]],
+    uint sg_id                          [[simdgroup_index_in_threadgroup]])
+{
+    uint tid = tid2.x;
+    device const ExpertTile32& tile = tiles[tg_id.y];
+    uint eid = tile.eid;
+    uint cnt = tile.cnt;
+    uint n0  = tg_id.x * 64;
+
+    uint sg_m = sg_id >> 1;
+    uint sg_n = sg_id & 1;
+    uint m_off = sg_m * 16;
+    bool has_h0 = (m_off < cnt);
+    bool has_h1 = (m_off + 8 < cnt);
+
+    threadgroup union {
+        struct {
+            half sX[32 * 32];
+            half sW[64 * 32];
+        } ab;
+        float sC[32 * 32];
+    } smem;
+
+    simdgroup_float8x8 C0[4], C1[4];
+    for (uint j = 0; j < 4; ++j) {
+        C0[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        C1[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    uint x_tok = tid >> 2;
+    uint x_col = (tid & 3u) * 8u;
+    uint lk_ld = (x_tok < cnt) ? x_tok : 0u;
+    device const half* x_row = moe_act + uint64_t(tile.tok[lk_ld]) * (8 * 512) + tile.slot[lk_ld] * 512;
+
+    uint w_row = tid >> 1;
+    uint w_sub = tid & 1u;
+    uint w_col = w_sub * 16u;
+    uint gn    = n0 + w_row;
+    uint64_t ew_row = uint64_t(eid) * (2048 * 96) + uint64_t(gn) * 96;
+    uint64_t es_row = uint64_t(eid) * (2048 * 8)  + uint64_t(gn) * 8;
+
+    for (uint g = 0; g < 8; ++g) {
+        half hsc = half(bf16_to_f32(Sd[es_row + g])), hbi = half(bf16_to_f32(Bd[es_row + g]));
+        for (uint half_g = 0; half_g < 2; ++half_g) {
+            uint kb = g * 64 + half_g * 32;
+            device const half4* xs = (device const half4*)(x_row + kb + x_col);
+            threadgroup half4*  xd = (threadgroup half4*)(smem.ab.sX + x_tok * 32 + x_col);
+            xd[0] = xs[0];
+            xd[1] = xs[1];
+
+            uint wc = g * 12 + (half_g * 2 + w_sub) * 3;
+            half4 v0, v1, v2, v3;
+            device const uint* pd = Wd + ew_row + wc;
+            unpack_q6_16(pd[0], pd[1], pd[2], v0, v1, v2, v3);
+            threadgroup half4* dw = (threadgroup half4*)(smem.ab.sW + w_row * 32 + w_col);
+            dw[0] = fma(v0, hsc, hbi);
+            dw[1] = fma(v1, hsc, hbi);
+            dw[2] = fma(v2, hsc, hbi);
+            dw[3] = fma(v3, hsc, hbi);
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (has_h0) {
+                for (uint kk = 0; kk < 32; kk += 8) {
+                    simdgroup_half8x8 A0, A1;
+                    simdgroup_load(A0, smem.ab.sX + m_off * 32 + kk, 32, ulong2(0), false);
+                    if (has_h1) simdgroup_load(A1, smem.ab.sX + (m_off + 8) * 32 + kk, 32, ulong2(0), false);
+                    for (uint j = 0; j < 4; ++j) {
+                        simdgroup_half8x8 B;
+                        simdgroup_load(B, smem.ab.sW + (sg_n * 32 + j * 8) * 32 + kk, 32, ulong2(0), true);
+                        simdgroup_multiply_accumulate(C0[j], A0, B, C0[j]);
+                        if (has_h1) simdgroup_multiply_accumulate(C1[j], A1, B, C1[j]);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    uint total_out = cnt * 32u;
+    for (uint half_n = 0; half_n < 2; ++half_n) {
+        if (sg_n == half_n && has_h0) {
+            for (uint j = 0; j < 4; ++j) {
+                simdgroup_store(C0[j], smem.sC + m_off * 32 + j * 8, 32);
+                if (has_h1) simdgroup_store(C1[j], smem.sC + (m_off + 8) * 32 + j * 8, 32);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint col_base = n0 + half_n * 32;
+        for (uint i = tid; i < total_out; i += 128) {
+            uint lk = i >> 5;
+            uint lr = i & 31;
+            uint m = tile.tok[lk];
+            uint sl = tile.slot[lk];
+            slot_out[uint64_t(m) * (8 * 2048) + sl * 2048 + col_base + lr] = top_w[m * 8 + sl] * smem.sC[i];
+        }
+        if (half_n == 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 kernel void swiglu_batch(
     device float*       gate_io [[buffer(0)]],
     device const float* up_in   [[buffer(1)]],

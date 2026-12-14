@@ -112,8 +112,10 @@ struct Qwen4Engine::Impl {
     id<MTLComputePipelineState> pso_moe_sh_gu = nil;
     id<MTLComputePipelineState> pso_moe_gu9 = nil;
     id<MTLComputePipelineState> pso_moe_r8_gu_q4 = nil;
+    id<MTLComputePipelineState> pso_moe_r8_gu_q6 = nil;
     id<MTLComputePipelineState> pso_moe_dn9 = nil;
     id<MTLComputePipelineState> pso_moe_dn9_q4 = nil;
+    id<MTLComputePipelineState> pso_moe_dn9_q6 = nil;
     id<MTLComputePipelineState> pso_lm1_q8 = nil;
     id<MTLComputePipelineState> pso_lm1_q6 = nil;
     id<MTLComputePipelineState> pso_lm2 = nil;
@@ -143,8 +145,10 @@ struct Qwen4Engine::Impl {
     id<MTLComputePipelineState> pso_b_moe_grp16 = nil;
     id<MTLComputePipelineState> pso_b_moe_amx_gu = nil;
     id<MTLComputePipelineState> pso_b_moe_amx_gu_q4 = nil;
+    id<MTLComputePipelineState> pso_b_moe_amx_gu_q6 = nil;
     id<MTLComputePipelineState> pso_b_moe_amx_dn = nil;
     id<MTLComputePipelineState> pso_b_moe_amx_dn_q4 = nil;
+    id<MTLComputePipelineState> pso_b_moe_amx_dn_q6 = nil;
     id<MTLComputePipelineState> pso_b_swiglu = nil;
     id<MTLComputePipelineState> pso_b_moe_red = nil;
 
@@ -170,10 +174,13 @@ struct Qwen4Engine::Impl {
     id<MTLComputePipelineState> pso_v_moe_sh_gu = nil;
     id<MTLComputePipelineState> pso_v_moe_gu_c1 = nil;
     id<MTLComputePipelineState> pso_v_moe_gu_c1_q4 = nil;
+    id<MTLComputePipelineState> pso_v_moe_gu_c1_q6 = nil;
     id<MTLComputePipelineState> pso_v_moe_gu = nil;
     id<MTLComputePipelineState> pso_v_moe_gu_q4 = nil;
+    id<MTLComputePipelineState> pso_v_moe_gu_q6 = nil;
     id<MTLComputePipelineState> pso_v_moe_dn = nil;
     id<MTLComputePipelineState> pso_v_moe_dn_q4 = nil;
+    id<MTLComputePipelineState> pso_v_moe_dn_q6 = nil;
     id<MTLComputePipelineState> pso_v_moe_sh_dn_red = nil;
     id<MTLComputePipelineState> pso_v_lm1 = nil;
     id<MTLComputePipelineState> pso_v_lm1_q6 = nil;
@@ -369,8 +376,10 @@ struct Qwen4Engine::Impl {
         pso_moe_sh_gu   = make_pso("moe_shared_gate_up_swiglu_q8");
         pso_moe_gu9     = make_pso("moe_all9_gate_up_swiglu_q8");
         pso_moe_r8_gu_q4 = make_pso("moe_routed8_gate_up_swiglu_q4");
+        pso_moe_r8_gu_q6 = make_pso("moe_routed8_gate_up_swiglu_q6");
         pso_moe_dn9     = make_pso("moe_down9_reduce_hc_inject_q8");
         pso_moe_dn9_q4  = make_pso("moe_down9_reduce_hc_inject_q4");
+        pso_moe_dn9_q6  = make_pso("moe_down9_reduce_hc_inject_q6");
         pso_lm1_q8      = make_pso("lm_head_argmax_stage1_q8");
         pso_lm1_q6      = make_pso("lm_head_argmax_stage1_q6");
         pso_lm2         = make_pso("lm_head_argmax_stage2");
@@ -400,8 +409,10 @@ struct Qwen4Engine::Impl {
         pso_b_moe_grp16  = make_pso("moe_group_experts32");
         pso_b_moe_amx_gu = make_pso("moe_routed_amx32_gu_q8");
         pso_b_moe_amx_gu_q4 = make_pso("moe_routed_amx32_gu_q4");
+        pso_b_moe_amx_gu_q6 = make_pso("moe_routed_amx32_gu_q6");
         pso_b_moe_amx_dn = make_pso("moe_routed_amx32_down_q8");
         pso_b_moe_amx_dn_q4 = make_pso("moe_routed_amx32_down_q4");
+        pso_b_moe_amx_dn_q6 = make_pso("moe_routed_amx32_down_q6");
         pso_b_swiglu     = make_pso("swiglu_batch");
         pso_b_moe_red    = make_pso("moe_reduce_hc_batch");
 
@@ -427,10 +438,13 @@ struct Qwen4Engine::Impl {
         pso_v_moe_sh_gu      = make_pso("moe_shared_smallm_gu_q8");
         pso_v_moe_gu_c1      = make_pso("moe_verify_gu_c1_q8");
         pso_v_moe_gu_c1_q4   = make_pso("moe_verify_gu_c1_q4");
+        pso_v_moe_gu_c1_q6   = make_pso("moe_verify_gu_c1_q6");
         pso_v_moe_gu         = make_pso("moe_verify_gu_q8");
         pso_v_moe_gu_q4      = make_pso("moe_verify_gu_q4");
+        pso_v_moe_gu_q6      = make_pso("moe_verify_gu_q6");
         pso_v_moe_dn         = make_pso("moe_verify_dn_q8");
         pso_v_moe_dn_q4      = make_pso("moe_verify_dn_q4");
+        pso_v_moe_dn_q6      = make_pso("moe_verify_dn_q6");
         pso_v_moe_sh_dn_red  = make_pso("moe_shared_smallm_dn_reduce_hc_q8");
         pso_v_lm1            = make_pso("lm_head_smallm_stage1_q8");
         pso_v_lm1_q6         = make_pso("lm_head_smallm_stage1_q6");
@@ -440,18 +454,18 @@ struct Qwen4Engine::Impl {
                pso_qgemv_q8 && pso_multi4_q8 && pso_multi4_lin_q8 && pso_ple_gc && pso_dn_conv && pso_dn_rec_st && pso_dn_rec_nm &&
                pso_attn_prep_all && pso_attn_prep_all_i8 && pso_qsa_score && pso_qsa_sel &&
                pso_attn_sdpa && pso_attn_sdpa_i8 && pso_moe_router && pso_moe_topk8 && pso_moe_sh_gu &&
-               pso_moe_gu9 && pso_moe_r8_gu_q4 && pso_moe_dn9 && pso_moe_dn9_q4 &&
+               pso_moe_gu9 && pso_moe_r8_gu_q4 && pso_moe_r8_gu_q6 && pso_moe_dn9 && pso_moe_dn9_q4 && pso_moe_dn9_q6 &&
                pso_lm1_q8 && pso_lm1_q6 && pso_lm2 && pso_cast_f16 && pso_b_embed_q8 && pso_b_hc_norm && pso_b_sgmm64_q8 &&
                pso_b_hc_up_epi && pso_b_ple_gc && pso_b_dn_conv && pso_b_dn_prep && pso_b_dn_scan &&
                pso_b_dn_ng && pso_b_attn_q && pso_b_attn_kv && pso_b_attn_kv_i8 && pso_b_qsa_idx && pso_b_qsa_cmp &&
                pso_b_qsa_score && pso_b_qsa_sel && pso_b_attn_sdpa && pso_b_attn_sdpa_i8 && pso_b_moe_router &&
-               pso_b_moe_topk8 && pso_b_moe_grp16 && pso_b_moe_amx_gu && pso_b_moe_amx_gu_q4 && pso_b_moe_amx_dn && pso_b_moe_amx_dn_q4 &&
+               pso_b_moe_topk8 && pso_b_moe_grp16 && pso_b_moe_amx_gu && pso_b_moe_amx_gu_q4 && pso_b_moe_amx_gu_q6 && pso_b_moe_amx_dn && pso_b_moe_amx_dn_q4 && pso_b_moe_amx_dn_q6 &&
                pso_b_swiglu && pso_b_moe_red &&
                pso_v_hc_norm && pso_v_qgemm && pso_v_qgemm_unroll && pso_v_multi4 && pso_v_hc_up && pso_v_tap_batch && pso_v_tap_m1 &&
                pso_v_ple_gc && pso_v_ple_commit && pso_v_dn_conv && pso_v_dn_ab && pso_v_dn_scan &&
                pso_v_dn_norm && pso_v_dn_commit_conv && pso_v_dn_commit_rec && pso_v_moe_router &&
-               pso_v_moe_grp && pso_v_moe_sh_gu && pso_v_moe_gu_c1 && pso_v_moe_gu_c1_q4 && pso_v_moe_gu && pso_v_moe_gu_q4 &&
-               pso_v_moe_dn && pso_v_moe_dn_q4 && pso_v_moe_sh_dn_red &&
+               pso_v_moe_grp && pso_v_moe_sh_gu && pso_v_moe_gu_c1 && pso_v_moe_gu_c1_q4 && pso_v_moe_gu_c1_q6 && pso_v_moe_gu && pso_v_moe_gu_q4 && pso_v_moe_gu_q6 &&
+               pso_v_moe_dn && pso_v_moe_dn_q4 && pso_v_moe_dn_q6 && pso_v_moe_sh_dn_red &&
                pso_v_lm1 && pso_v_lm1_q6 && pso_v_lm2;
     }
 
@@ -997,7 +1011,7 @@ struct Qwen4Engine::Impl {
         [enc setBuffer:buf_top_w offset:0 atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-        if (conc || weights.moe_is_q4) {
+        if (conc || weights.moe_bits != 8) {
             [enc setComputePipelineState:pso_moe_sh_gu];
             [enc setBuffer:buf_x_h offset:0 atIndex:0];
             [enc setBuffer:M.shared_gate.w_buf offset:M.shared_gate.w_off atIndex:1];
@@ -1011,8 +1025,8 @@ struct Qwen4Engine::Impl {
             maybe_bar(enc, conc);
         }
 
-        if (weights.moe_is_q4) {
-            [enc setComputePipelineState:pso_moe_r8_gu_q4];
+        if (weights.moe_bits != 8) {
+            [enc setComputePipelineState:(weights.moe_bits == 4 ? pso_moe_r8_gu_q4 : pso_moe_r8_gu_q6)];
             [enc setBuffer:buf_x_h offset:0 atIndex:0];
             [enc setBuffer:buf_top_idx offset:0 atIndex:1];
             [enc setBuffer:M.switch_gate.w_buf offset:M.switch_gate.w_off atIndex:2];
@@ -1045,7 +1059,7 @@ struct Qwen4Engine::Impl {
             maybe_bar(enc, conc);
         }
 
-        [enc setComputePipelineState:(weights.moe_is_q4 ? pso_moe_dn9_q4 : pso_moe_dn9)];
+        [enc setComputePipelineState:(weights.moe_bits == 4 ? pso_moe_dn9_q4 : (weights.moe_bits == 6 ? pso_moe_dn9_q6 : pso_moe_dn9))];
         [enc setBuffer:buf_moe_act offset:0 atIndex:0];
         [enc setBuffer:buf_top_idx offset:0 atIndex:1];
         [enc setBuffer:buf_top_w offset:0 atIndex:2];
@@ -1462,7 +1476,7 @@ struct Qwen4Engine::Impl {
                 [enc endEncoding];
                 enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 
-                [enc setComputePipelineState:(weights.moe_is_q4 ? pso_b_moe_amx_gu_q4 : pso_b_moe_amx_gu)];
+                [enc setComputePipelineState:(weights.moe_bits == 4 ? pso_b_moe_amx_gu_q4 : (weights.moe_bits == 6 ? pso_b_moe_amx_gu_q6 : pso_b_moe_amx_gu))];
                 [enc setBuffer:buf_x offset:0 atIndex:0];
                 [enc setBuffer:buf_moe_tiles offset:0 atIndex:1];
                 [enc setBuffer:MO.switch_gate.w_buf offset:MO.switch_gate.w_off atIndex:2];
@@ -1476,7 +1490,7 @@ struct Qwen4Engine::Impl {
                                       threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 barrier();
 
-                [enc setComputePipelineState:(weights.moe_is_q4 ? pso_b_moe_amx_dn_q4 : pso_b_moe_amx_dn)];
+                [enc setComputePipelineState:(weights.moe_bits == 4 ? pso_b_moe_amx_dn_q4 : (weights.moe_bits == 6 ? pso_b_moe_amx_dn_q6 : pso_b_moe_amx_dn))];
                 [enc setBuffer:buf_moe_act offset:0 atIndex:0];
                 [enc setBuffer:buf_moe_tiles offset:0 atIndex:1];
                 [enc setBuffer:buf_top_w offset:0 atIndex:2];
@@ -1927,7 +1941,7 @@ struct Qwen4Engine::Impl {
                 [enc dispatchThreadgroups:MTLSizeMake(128, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
                 // Serial compute encoder guarantees memory visibility for buf_ind_gu_c1/gu/dn without splitting encoders!
-                [enc setComputePipelineState:(weights.moe_is_q4 ? pso_v_moe_gu_c1_q4 : pso_v_moe_gu_c1)];
+                [enc setComputePipelineState:(weights.moe_bits == 4 ? pso_v_moe_gu_c1_q4 : (weights.moe_bits == 6 ? pso_v_moe_gu_c1_q6 : pso_v_moe_gu_c1))];
                 [enc setBuffer:buf_v_x_h offset:0 atIndex:0];
                 [enc setBuffer:buf_ver_tiles offset:0 atIndex:1];
                 [enc setBuffer:MO.switch_gate.w_buf offset:MO.switch_gate.w_off atIndex:2];
@@ -1940,7 +1954,7 @@ struct Qwen4Engine::Impl {
                 [enc dispatchThreadgroupsWithIndirectBuffer:buf_ind_gu_c1 indirectBufferOffset:0
                                       threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                [enc setComputePipelineState:(weights.moe_is_q4 ? pso_v_moe_gu_q4 : pso_v_moe_gu)];
+                [enc setComputePipelineState:(weights.moe_bits == 4 ? pso_v_moe_gu_q4 : (weights.moe_bits == 6 ? pso_v_moe_gu_q6 : pso_v_moe_gu))];
                 [enc setBuffer:buf_v_x_h offset:0 atIndex:0];
                 [enc setBuffer:buf_ver_tiles offset:0 atIndex:1];
                 [enc setBuffer:MO.switch_gate.w_buf offset:MO.switch_gate.w_off atIndex:2];
@@ -1953,7 +1967,7 @@ struct Qwen4Engine::Impl {
                 [enc dispatchThreadgroupsWithIndirectBuffer:buf_ind_gu indirectBufferOffset:0
                                       threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                [enc setComputePipelineState:(weights.moe_is_q4 ? pso_v_moe_dn_q4 : pso_v_moe_dn)];
+                [enc setComputePipelineState:(weights.moe_bits == 4 ? pso_v_moe_dn_q4 : (weights.moe_bits == 6 ? pso_v_moe_dn_q6 : pso_v_moe_dn))];
                 [enc setBuffer:buf_moe_act offset:0 atIndex:0];
                 [enc setBuffer:buf_ver_tiles offset:0 atIndex:1];
                 [enc setBuffer:buf_top_w offset:0 atIndex:2];
@@ -2489,11 +2503,15 @@ bool Qwen4Engine::load(const std::string& model_dir, int max_ctx, bool warm_page
         impl_->residency.add_buffers(rbufs);
     }
 
-    const char* quant_str = (impl_->weights.moe_is_q4 && impl_->weights.lm_head_is_q6) ? "oQ4e (Q4-MoE/Q6-LM/Q8-dense)" :
-                            (impl_->weights.moe_is_q4 ? "Q4-MoE/Q8-dense" : "8-bit");
-    fprintf(stderr, "[baremetal/qwen4] GPU: %s | %s (%.2f GB) | PLE: %s-%s | KV: %s | Spec: %s | Residency: %s\n",
+    const char* quant_str =
+        (impl_->weights.moe_bits == 4 && impl_->weights.lm_head_is_q6) ? "oQ4e (Q4-MoE/Q6-LM/Q8-dense)" :
+        (impl_->weights.moe_bits == 4) ? "Q4-MoE/Q8-dense" :
+        (impl_->weights.moe_bits == 6 && impl_->weights.lm_head_is_q6) ? "oQ6e (Q6-MoE/Q6-LM/Q8-dense)" :
+        (impl_->weights.moe_bits == 6) ? "oQ6e (Q6-MoE/Q8-dense)" :
+        "8-bit";
+    fprintf(stderr, "[baremetal/qwen4] GPU: %s | %s (%.2f GB) | PLE: Q%d-%s | KV: %s | Spec: %s | Residency: %s\n",
             [[impl_->device name] UTF8String], quant_str, impl_->weights.core_weight_bytes / 1e9,
-            impl_->ple.is_q4() ? "Q4" : "Q8",
+            impl_->ple.bits(),
             ple_ram ? "RAM" : "mmap+512K", kv_int8 ? "int8" : "fp16",
             impl_->dflash.is_loaded() ? "DFlash2 (block=8)" : "off",
             impl_->residency.active() ? "MTLResidencySet" : "off");

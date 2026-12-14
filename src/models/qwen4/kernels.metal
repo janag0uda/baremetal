@@ -44,6 +44,12 @@ static inline void unpack_q6_16(uint w0, uint w1, uint w2,
     v3 = half4(half((w2 >> 8) & 63u), half((w2 >> 14) & 63u), half((w2 >> 20) & 63u), half((w2 >> 26) & 63u));
 }
 
+static inline half4 dot_q6_16(device const uint* wp, half4 x0, half4 x1, half4 x2, half4 x3) {
+    half4 v0, v1, v2, v3;
+    unpack_q6_16(wp[0], wp[1], wp[2], v0, v1, v2, v3);
+    return fma(x0, v0, fma(x1, v1, fma(x2, v2, x3 * v3)));
+}
+
 // ============================================================================
 // 1. Embedding lookup (Q8 affine, group_size=64) + tile into 4-stream HC [8192]
 // ============================================================================
@@ -1288,6 +1294,59 @@ kernel void moe_routed8_gate_up_swiglu_q4(
     }
 }
 
+// Q6 Routed-8 Gate + Up + SwiGLU for M=1 decode (oQ6e-mtp: bits=6, gs=64 -> [256, 512, 384] U32)
+kernel void moe_routed8_gate_up_swiglu_q6(
+    device const half*   x_h      [[buffer(0)]],
+    device const uint*   top_idx  [[buffer(1)]],
+    device const uint*   Wg       [[buffer(2)]], // [256, 512, 384] U32
+    device const ushort* Sg       [[buffer(3)]], // [256, 512, 32] BF16
+    device const ushort* Bg       [[buffer(4)]],
+    device const uint*   Wu       [[buffer(5)]],
+    device const ushort* Su       [[buffer(6)]],
+    device const ushort* Bu       [[buffer(7)]],
+    device half*         moe_act  [[buffer(8)]], // [9, 512]
+    uint2 tg_id                   [[threadgroup_position_in_grid]], // (512, 8)
+    uint lid                      [[thread_index_in_simdgroup]])    // 0..31
+{
+    uint row = tg_id.x;
+    uint e_slot = tg_id.y;
+    uint g_sub = lid >> 2;
+    uint w_sub = lid & 3;
+    float gv = 0.0f, uv = 0.0f;
+
+    uint eid = top_idx[e_slot];
+    uint64_t e_off_w = uint64_t(eid) * (512 * 384) + uint64_t(row) * 384;
+    uint64_t e_off_s = uint64_t(eid) * (512 * 32)  + uint64_t(row) * 32;
+    device const uint*   pWg = Wg + e_off_w;
+    device const ushort* pSg = Sg + e_off_s;
+    device const ushort* pBg = Bg + e_off_s;
+    device const uint*   pWu = Wu + e_off_w;
+    device const ushort* pSu = Su + e_off_s;
+    device const ushort* pBu = Bu + e_off_s;
+
+    for (uint g = g_sub; g < 32; g += 8) {
+        uint kb = g * 64 + w_sub * 16;
+        device const half4* xp = (device const half4*)(x_h + kb);
+        half4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+        half4 xs = (x0 + x1) + (x2 + x3);
+        float sx = float(xs.x + xs.y) + float(xs.z + xs.w);
+        uint wc = g * 12 + w_sub * 3;
+
+        half4 mg = dot_q6_16(pWg + wc, x0, x1, x2, x3);
+        gv = fma(bf16_to_f32(pSg[g]), float(mg.x + mg.y) + float(mg.z + mg.w),
+             fma(bf16_to_f32(pBg[g]), sx, gv));
+
+        half4 mu = dot_q6_16(pWu + wc, x0, x1, x2, x3);
+        uv = fma(bf16_to_f32(pSu[g]), float(mu.x + mu.y) + float(mu.z + mu.w),
+             fma(bf16_to_f32(pBu[g]), sx, uv));
+    }
+    gv = simd_sum(gv);
+    uv = simd_sum(uv);
+    if (lid == 0) {
+        moe_act[e_slot * 512 + row] = half(fast_silu(gv) * uv);
+    }
+}
+
 // ZERO-BARRIER, ZERO-LOOP, k5c_2r_32 MoE Down9 + Reduce + HC-Inject!
 // 1024 TGs x 32 threads (2 rows/TG = 2048 rows, 32 lanes x uint4 = ENTIRE 512-elem row!)
 kernel void moe_down9_reduce_hc_inject_q8(
@@ -1420,6 +1479,90 @@ kernel void moe_down9_reduce_hc_inject_q4(
                          bf16_to_f32(Bd[es_base]) * sx), t0);
 
         half4 m1 = dot_q4_16(*(device const uint2*)(Wd + ew_base + 64), xe0, xo0, xe1, xo1);
+        t1 = fma(ew, fma(bf16_to_f32(Sd[es_base + 8]), float(m1.x + m1.y) + float(m1.z + m1.w),
+                         bf16_to_f32(Bd[es_base + 8]) * sx), t1);
+    }
+
+    // Shared expert (e == 8, Q8)
+    {
+        device const half4* xp = (device const half4*)(moe_act + 8 * 512 + kb);
+        half4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+        half4 xs = (x0 + x1) + (x2 + x3);
+        float sx = float(xs.x + xs.y) + float(xs.z + xs.w);
+        float sw = shared_w[0];
+        uint64_t w_base = uint64_t(row0) * 128 + wc8;
+        uint64_t s_base = uint64_t(row0) * 8   + g;
+
+        uint4 p0 = *(device const uint4*)(Wsh + w_base);
+        half4 m0 = fma(x0, half4(as_type<uchar4>(p0.x)), fma(x1, half4(as_type<uchar4>(p0.y)),
+                   fma(x2, half4(as_type<uchar4>(p0.z)), x3 * half4(as_type<uchar4>(p0.w)))));
+        t0 = fma(sw, fma(bf16_to_f32(Ssh[s_base]), float(m0.x + m0.y) + float(m0.z + m0.w),
+                         bf16_to_f32(Bsh[s_base]) * sx), t0);
+
+        uint4 p1 = *(device const uint4*)(Wsh + w_base + 128);
+        half4 m1 = fma(x0, half4(as_type<uchar4>(p1.x)), fma(x1, half4(as_type<uchar4>(p1.y)),
+                   fma(x2, half4(as_type<uchar4>(p1.z)), x3 * half4(as_type<uchar4>(p1.w)))));
+        t1 = fma(sw, fma(bf16_to_f32(Ssh[s_base + 8]), float(m1.x + m1.y) + float(m1.z + m1.w),
+                         bf16_to_f32(Bsh[s_base + 8]) * sx), t1);
+    }
+
+    t0 = simd_sum(t0);
+    t1 = simd_sum(t1);
+
+    if (lid == 0) {
+        float4 iw = *(device const float4*)inject_w;
+        hc_state[0 * 2048 + row0]     += t0 * iw.x;
+        hc_state[1 * 2048 + row0]     += t0 * iw.y;
+        hc_state[2 * 2048 + row0]     += t0 * iw.z;
+        hc_state[3 * 2048 + row0]     += t0 * iw.w;
+        hc_state[0 * 2048 + row0 + 1] += t1 * iw.x;
+        hc_state[1 * 2048 + row0 + 1] += t1 * iw.y;
+        hc_state[2 * 2048 + row0 + 1] += t1 * iw.z;
+        hc_state[3 * 2048 + row0 + 1] += t1 * iw.w;
+    }
+}
+
+// Q6 Routed (e=0..7, [256, 2048, 96]) + Q8 Shared (e=8) MoE Down9 + Reduce + HC-Inject for M=1 decode
+kernel void moe_down9_reduce_hc_inject_q6(
+    device const half*   moe_act   [[buffer(0)]], // [9, 512] half
+    device const uint*   top_idx   [[buffer(1)]],
+    device const float*  top_w     [[buffer(2)]],
+    device const float*  shared_w  [[buffer(3)]],
+    device const uint*   Wd        [[buffer(4)]], // Q6 [256, 2048, 96]
+    device const ushort* Sd        [[buffer(5)]], // [256, 2048, 8]
+    device const ushort* Bd        [[buffer(6)]],
+    device const uint*   Wsh       [[buffer(7)]], // Q8 [2048, 128]
+    device const ushort* Ssh       [[buffer(8)]], // [2048, 8]
+    device const ushort* Bsh       [[buffer(9)]],
+    device const float*  inject_w  [[buffer(10)]],
+    device float*        hc_state  [[buffer(11)]],
+    uint tg_id                     [[threadgroup_position_in_grid]], // 0..1023
+    uint lid                       [[thread_index_in_simdgroup]])    // 0..31
+{
+    uint row0 = tg_id * 2;
+    uint g    = lid >> 2; // 0..7
+    uint kb   = lid * 16;
+    uint wc6  = lid * 3;
+    uint wc8  = lid * 4;
+
+    float t0 = 0.0f, t1 = 0.0f;
+
+    for (uint e = 0; e < 8; ++e) {
+        device const half4* xp = (device const half4*)(moe_act + e * 512 + kb);
+        half4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+        half4 xs = (x0 + x1) + (x2 + x3);
+        float sx = float(xs.x + xs.y) + float(xs.z + xs.w);
+
+        uint eid = top_idx[e];
+        float ew = top_w[e];
+        uint64_t ew_base = uint64_t(eid) * (2048 * 96) + uint64_t(row0) * 96 + wc6;
+        uint64_t es_base = uint64_t(eid) * (2048 * 8)  + uint64_t(row0) * 8  + g;
+
+        half4 m0 = dot_q6_16(Wd + ew_base, x0, x1, x2, x3);
+        t0 = fma(ew, fma(bf16_to_f32(Sd[es_base]), float(m0.x + m0.y) + float(m0.z + m0.w),
+                         bf16_to_f32(Bd[es_base]) * sx), t0);
+
+        half4 m1 = dot_q6_16(Wd + ew_base + 96, x0, x1, x2, x3);
         t1 = fma(ew, fma(bf16_to_f32(Sd[es_base + 8]), float(m1.x + m1.y) + float(m1.z + m1.w),
                          bf16_to_f32(Bd[es_base + 8]) * sx), t1);
     }

@@ -113,6 +113,34 @@ private:
                     float* gd = dst + g * 32;
                     for (int i = 0; i < 32; ++i) gd[i] = (float)gb[i] * sc + bi;
                 }
+            } else if (sharded_bits_ == 6) {
+                const uint32_t* words = (const uint32_t*)(sh.w_ptr + lr * 96ULL);
+                for (int g = 0; g < 4; ++g) {
+                    float sc = bf16_to_f32(sv[g]);
+                    float bi = bf16_to_f32(bv[g]);
+                    const uint32_t* gw = words + g * 6;
+                    float* gd = dst + g * 32;
+                    for (int h = 0; h < 2; ++h) {
+                        uint32_t w0 = gw[h * 3 + 0], w1 = gw[h * 3 + 1], w2 = gw[h * 3 + 2];
+                        float* o = gd + h * 16;
+                        o[0]  = (float)(w0 & 63u) * sc + bi;
+                        o[1]  = (float)((w0 >> 6) & 63u) * sc + bi;
+                        o[2]  = (float)((w0 >> 12) & 63u) * sc + bi;
+                        o[3]  = (float)((w0 >> 18) & 63u) * sc + bi;
+                        o[4]  = (float)((w0 >> 24) & 63u) * sc + bi;
+                        o[5]  = (float)(((w0 >> 30) | (w1 << 2)) & 63u) * sc + bi;
+                        o[6]  = (float)((w1 >> 4) & 63u) * sc + bi;
+                        o[7]  = (float)((w1 >> 10) & 63u) * sc + bi;
+                        o[8]  = (float)((w1 >> 16) & 63u) * sc + bi;
+                        o[9]  = (float)((w1 >> 22) & 63u) * sc + bi;
+                        o[10] = (float)(((w1 >> 28) | (w2 << 4)) & 63u) * sc + bi;
+                        o[11] = (float)((w2 >> 2) & 63u) * sc + bi;
+                        o[12] = (float)((w2 >> 8) & 63u) * sc + bi;
+                        o[13] = (float)((w2 >> 14) & 63u) * sc + bi;
+                        o[14] = (float)((w2 >> 20) & 63u) * sc + bi;
+                        o[15] = (float)((w2 >> 26) & 63u) * sc + bi;
+                    }
+                }
             } else {
                 const uint8_t* bytes = sh.w_ptr + lr * 64ULL;
                 for (int g = 0; g < 4; ++g) {
@@ -239,7 +267,7 @@ public:
                 if (si == 0) {
                     shard_rows_ = (uint64_t)shard_hdrs[it_w->second][bk + ".weight"]["shape"][0].as_int();
                     int64_t w_cols = shard_hdrs[it_w->second][bk + ".weight"]["shape"][1].as_int();
-                    sharded_bits_ = (w_cols == 32) ? 8 : 4;
+                    sharded_bits_ = (w_cols == 32) ? 8 : (w_cols == 24 ? 6 : 4);
                 }
                 q4_shards_.push_back(sh);
             }
@@ -280,9 +308,10 @@ public:
     bool is_ready() const { return ready_; }
     bool is_ram_mode() const { return ram_mode_; }
     bool is_q4() const { return sharded_ && sharded_bits_ == 4; }
+    int bits() const { return sharded_ ? sharded_bits_ : 8; }
     uint64_t total_bytes() const {
         if (sharded_) {
-            uint64_t bpr = (sharded_bits_ == 8) ? 144ULL : 80ULL; // 128B or 64B weights + 8B scales + 8B biases
+            uint64_t bpr = (sharded_bits_ == 8) ? 144ULL : (sharded_bits_ == 6 ? 112ULL : 80ULL);
             return (uint64_t)q4_shards_.size() * shard_rows_ * bpr;
         }
         uint64_t tot = 0;

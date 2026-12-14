@@ -477,7 +477,8 @@ bool ModelWeights::load(const std::string& model_dir, MtlDevHandle device, bool 
     }
 
     // 6. Auto-detect delta-norm (1 + w) convention from first full-attention indexer k_layernorm & fold +1.0 in-place!
-    moe_is_q4 = (!layers.empty() && layers[0].mlp.switch_gate.bits == 4);
+    moe_bits = !layers.empty() ? layers[0].mlp.switch_gate.bits : 8;
+    moe_is_q4 = (moe_bits == 4);
     lm_head_is_q6 = (lm_head.bits == 6);
     delta_norms = false;
     for (int i = 0; i < cfg.num_layers; ++i) {

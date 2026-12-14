@@ -104,6 +104,7 @@ final class BaremetalViewModel: ObservableObject {
     private var timer: Timer?
     private var managedProcess: Process?
     private var lastRecordedDecode: Double = 0
+    private var lastServerModelPath: String = ""
 
     static var projectRoot: String {
         if let env = ProcessInfo.processInfo.environment["BAREMETAL_ROOT"], !env.isEmpty {
@@ -119,6 +120,13 @@ final class BaremetalViewModel: ObservableObject {
 
     var binaryPath: String { "\(Self.projectRoot)/baremetal" }
     var showcasePath: String { "\(Self.projectRoot)/showcase.html" }
+    var launchAgentLabel: String { "com.local.qwen4flash-server" }
+    var launchAgentPlistPath: String {
+        "\(FileManager.default.homeDirectoryForCurrentUser.path)/Library/LaunchAgents/\(launchAgentLabel).plist"
+    }
+    var launchAgentErrLogPath: String {
+        "\(FileManager.default.homeDirectoryForCurrentUser.path)/Library/Logs/qwen4flash-server.err.log"
+    }
     var logPath: String { "/tmp/baremetal-menu-server.log" }
     var baseURL: String { "http://127.0.0.1:\(port)" }
 
@@ -148,8 +156,23 @@ final class BaremetalViewModel: ObservableObject {
                 let decoded = try JSONDecoder().decode(HealthResponse.self, from: data)
                 self.health = decoded
                 self.isOnline = true
-                if let mp = decoded.model_path, !mp.isEmpty, selectedModelPath.isEmpty {
-                    selectedModelPath = mp
+                if let mp = decoded.model_path, !mp.isEmpty {
+                    if mp != lastServerModelPath {
+                        if !lastServerModelPath.isEmpty {
+                            decodeHistory.removeAll()
+                            lastRecordedDecode = 0
+                        }
+                        lastServerModelPath = mp
+                        selectedModelPath = mp
+                        if !models.contains(where: { $0.id == mp }) {
+                            scanModels()
+                        }
+                    } else if selectedModelPath.isEmpty {
+                        selectedModelPath = mp
+                    }
+                    if decoded.status == "ready" && (statusNote.hasPrefix("Switching") || statusNote.hasPrefix("Launching")) {
+                        statusNote = ""
+                    }
                 }
                 if let tps = decoded.last_metrics?.decode_tok_s, tps > 0.1 {
                     if abs(tps - lastRecordedDecode) > 0.05 || decodeHistory.isEmpty {
@@ -250,7 +273,6 @@ final class BaremetalViewModel: ObservableObject {
     }
 
     func startOrSwitchServer() {
-        stopServerInternal()
         guard !selectedModelPath.isEmpty else {
             statusNote = "Select a model first"
             return
@@ -260,7 +282,9 @@ final class BaremetalViewModel: ObservableObject {
             return
         }
 
-        let selectedArch = models.first(where: { $0.id == selectedModelPath })?.arch ?? "qwen4_moe"
+        let targetPath = selectedModelPath
+        let targetName = URL(fileURLWithPath: targetPath).lastPathComponent
+        let selectedArch = models.first(where: { $0.id == targetPath })?.arch ?? "qwen4_moe"
         var args = [
             "--serve",
             "--host", "127.0.0.1",
@@ -269,7 +293,7 @@ final class BaremetalViewModel: ObservableObject {
             "--no-lock",
             "--keep-alive", "120",
             "--prefill-bound-ms", "2000",
-            "--model", selectedModelPath
+            "--model", targetPath
         ]
         if selectedArch == "qwen4_moe" {
             args += ["--ple-io", pleRam ? "ram" : "mmap"]
@@ -278,50 +302,180 @@ final class BaremetalViewModel: ObservableObject {
             args += ["--mtp", "\(mtpK)"]
         }
 
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: binaryPath)
-        proc.arguments = args
-        proc.currentDirectoryURL = URL(fileURLWithPath: Self.projectRoot)
+        statusNote = "Switching to \(targetName)..."
+        isOnline = false
+        health = nil
+        decodeHistory.removeAll()
+        lastRecordedDecode = 0
 
-        FileManager.default.createFile(atPath: logPath, contents: nil)
-        if let fh = FileHandle(forWritingAtPath: logPath) {
-            fh.truncateFile(atOffset: 0)
-            proc.standardOutput = fh
-            proc.standardError = fh
-        }
-        do {
-            try proc.run()
-            managedProcess = proc
-            statusNote = "Launching baremetal on :\(port)..."
-            Task {
-                try? await Task.sleep(nanoseconds: 800_000_000)
-                await pollOnce()
+        let useLaunchAgent = (port == 8081 && FileManager.default.fileExists(atPath: launchAgentPlistPath))
+        let bin = binaryPath
+        let root = Self.projectRoot
+        let plistPath = launchAgentPlistPath
+        let label = launchAgentLabel
+        let errLog = launchAgentErrLogPath
+        let directLog = logPath
+        let pPort = port
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            Self.stopServerBlocking(port: pPort, label: label)
+
+            if useLaunchAgent {
+                let errMsg = Self.updateAndBootstrapLaunchAgent(
+                    plistPath: plistPath,
+                    label: label,
+                    binaryPath: bin,
+                    args: args,
+                    workingDir: root,
+                    errLogPath: errLog
+                )
+                await MainActor.run {
+                    if let err = errMsg {
+                        self?.statusNote = "Switch failed: \(err)"
+                    } else {
+                        self?.statusNote = "Launching \(targetName) (default)..."
+                    }
+                }
+            } else {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: bin)
+                proc.arguments = args
+                proc.currentDirectoryURL = URL(fileURLWithPath: root)
+
+                FileManager.default.createFile(atPath: directLog, contents: nil)
+                if let fh = FileHandle(forWritingAtPath: directLog) {
+                    fh.truncateFile(atOffset: 0)
+                    proc.standardOutput = fh
+                    proc.standardError = fh
+                }
+                do {
+                    try proc.run()
+                    await MainActor.run {
+                        self?.managedProcess = proc
+                        self?.statusNote = "Launching \(targetName) on :\(pPort)..."
+                    }
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    if !proc.isRunning {
+                        let tail = Self.readLastNonEmptyLine(path: directLog) ?? "exit code \(proc.terminationStatus)"
+                        await MainActor.run {
+                            self?.statusNote = "Failed: \(tail)"
+                        }
+                    }
+                } catch {
+                    await MainActor.run {
+                        self?.statusNote = "Launch failed: \(error.localizedDescription)"
+                    }
+                }
             }
-        } catch {
-            statusNote = "Launch failed: \(error.localizedDescription)"
+
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            await self?.pollOnce()
         }
     }
 
     func stopServer() {
-        stopServerInternal()
-        statusNote = "Stopped server on :\(port)"
-        Task {
-            try? await Task.sleep(nanoseconds: 400_000_000)
-            await pollOnce()
-        }
-    }
-
-    private func stopServerInternal() {
+        let pPort = port
+        let label = launchAgentLabel
         if let p = managedProcess, p.isRunning {
             p.terminate()
             managedProcess = nil
         }
-        // Also gracefully stop any baremetal/qwen4flash listening on `port`
-        let killer = Process()
-        killer.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        killer.arguments = ["-c", "lsof -ti tcp:\(port) -sTCP:LISTEN | xargs kill 2>/dev/null || true"]
-        try? killer.run()
-        killer.waitUntilExit()
+        statusNote = "Stopping server on :\(pPort)..."
+        Task.detached(priority: .userInitiated) { [weak self] in
+            Self.stopServerBlocking(port: pPort, label: label)
+            await MainActor.run {
+                self?.isOnline = false
+                self?.health = nil
+                self?.statusNote = "Stopped server on :\(pPort)"
+            }
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            await self?.pollOnce()
+        }
+    }
+
+    nonisolated private static func runShell(_ cmd: String) -> (Int32, String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        p.arguments = ["-c", cmd]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        do {
+            try p.run()
+            p.waitUntilExit()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            let out = String(data: data, encoding: .utf8) ?? ""
+            return (p.terminationStatus, out.trimmingCharacters(in: .whitespacesAndNewlines))
+        } catch {
+            return (-1, error.localizedDescription)
+        }
+    }
+
+    nonisolated private static func stopServerBlocking(port: Int, label: String) {
+        let script = """
+        UID_NUM=$(id -u)
+        launchctl bootout "gui/$UID_NUM/\(label)" 2>/dev/null || true
+        launchctl bootout "gui/$UID_NUM/com.local.baremetal-server" 2>/dev/null || true
+        PIDS=$(lsof -ti tcp:\(port) -sTCP:LISTEN 2>/dev/null || true)
+        if [ -n "$PIDS" ]; then
+            echo "$PIDS" | xargs kill 2>/dev/null || true
+            for i in $(seq 1 25); do
+                sleep 0.1
+                [ -z "$(lsof -ti tcp:\(port) -sTCP:LISTEN 2>/dev/null)" ] && break
+            done
+            PIDS=$(lsof -ti tcp:\(port) -sTCP:LISTEN 2>/dev/null || true)
+            if [ -n "$PIDS" ]; then
+                echo "$PIDS" | xargs kill -9 2>/dev/null || true
+                sleep 0.3
+            fi
+        fi
+        """
+        _ = runShell(script)
+    }
+
+    nonisolated private static func updateAndBootstrapLaunchAgent(
+        plistPath: String,
+        label: String,
+        binaryPath: String,
+        args: [String],
+        workingDir: String,
+        errLogPath: String
+    ) -> String? {
+        let url = URL(fileURLWithPath: plistPath)
+        var dict: [String: Any] = [:]
+        if let data = try? Data(contentsOf: url),
+           let loaded = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
+            dict = loaded
+        }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        dict["Label"] = label
+        dict["ProcessType"] = "Interactive"
+        dict["ProgramArguments"] = [binaryPath] + args
+        dict["WorkingDirectory"] = workingDir
+        dict["EnvironmentVariables"] = ["HOME": home]
+        dict["RunAtLoad"] = true
+        dict["KeepAlive"] = true
+        dict["ThrottleInterval"] = 5
+        dict["StandardOutPath"] = "\(home)/Library/Logs/qwen4flash-server.log"
+        dict["StandardErrorPath"] = errLogPath
+
+        do {
+            let outData = try PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
+            try outData.write(to: url, options: .atomic)
+        } catch {
+            return "plist write: \(error.localizedDescription)"
+        }
+
+        let (rc, out) = runShell("UID_NUM=$(id -u); launchctl bootstrap \"gui/$UID_NUM\" \"\(plistPath)\"")
+        if rc != 0 {
+            return out.isEmpty ? "launchctl exit \(rc)" : out
+        }
+        return nil
+    }
+
+    nonisolated private static func readLastNonEmptyLine(path: String) -> String? {
+        guard let txt = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+        return txt.split(whereSeparator: \.isNewline).map(String.init).last(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty })
     }
 
     func sendQuickPrompt() {
@@ -380,7 +534,9 @@ final class BaremetalViewModel: ObservableObject {
     }
 
     func openLogs() {
-        let p = FileManager.default.fileExists(atPath: logPath) ? logPath : "/tmp/qwen4flash-server.log"
+        let p = FileManager.default.fileExists(atPath: launchAgentErrLogPath)
+            ? launchAgentErrLogPath
+            : (FileManager.default.fileExists(atPath: logPath) ? logPath : "/tmp/qwen4flash-server.log")
         NSWorkspace.shared.open(URL(fileURLWithPath: p))
     }
 }
@@ -609,14 +765,26 @@ struct BaremetalPopoverView: View {
             // Collapsible Model Switcher & Server Controls
             DisclosureGroup(isExpanded: $showControls) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Picker("Model", selection: $vm.selectedModelPath) {
-                        ForEach(vm.models) { m in
-                            Text("\(m.name) (\(m.archLabel), \(String(format: "%.0fG", m.sizeGB)))")
-                                .tag(m.id)
+                    HStack(spacing: 6) {
+                        Picker("Model", selection: $vm.selectedModelPath) {
+                            ForEach(vm.models) { m in
+                                Text("\(m.name) (\(m.archLabel), \(String(format: "%.0fG", m.sizeGB)))")
+                                    .tag(m.id)
+                            }
                         }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        Button(action: { vm.scanModels() }) {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundColor(BMTheme.textMuted)
+                                .padding(5)
+                                .background(Color.white.opacity(0.06))
+                                .cornerRadius(5)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Rescan ~/.mlx-serve/models")
                     }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
 
                     HStack(spacing: 10) {
                         Toggle("PLE RAM", isOn: $vm.pleRam)
@@ -681,6 +849,9 @@ struct BaremetalPopoverView: View {
             .background(BMTheme.card)
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(BMTheme.border, lineWidth: 1))
             .cornerRadius(10)
+            .onChange(of: showControls) { _, expanded in
+                if expanded { vm.scanModels() }
+            }
 
             // Action Footer
             HStack(spacing: 8) {

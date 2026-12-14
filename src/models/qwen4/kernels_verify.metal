@@ -1419,6 +1419,195 @@ kernel void moe_verify_dn_q4(
     }
 }
 
+//    d1-Q6) Ultra-lean cnt==1 Gate + Up + SwiGLU (Q6, bits=6, gs=64): Indirect Grid (64, n_c1, 1) x 128t
+kernel void moe_verify_gu_c1_q6(
+    device const half*       x_h     [[buffer(0)]], // [M, 2048]
+    device const UniqueExp8* tiles   [[buffer(1)]], // tiles[0..n_c1-1]
+    device const uint*       Wg      [[buffer(2)]], // [256, 512, 384]
+    device const ushort*     Sg      [[buffer(3)]], // [256, 512, 32]
+    device const ushort*     Bg      [[buffer(4)]],
+    device const uint*       Wu      [[buffer(5)]],
+    device const ushort*     Su      [[buffer(6)]],
+    device const ushort*     Bu      [[buffer(7)]],
+    device half*             moe_act [[buffer(8)]], // [M, 9, 512]
+    uint2 tg_id                      [[threadgroup_position_in_grid]], // (64, n_c1)
+    uint sg_id                       [[simdgroup_index_in_threadgroup]],
+    uint lid                         [[thread_index_in_simdgroup]])
+{
+    uint row0 = (tg_id.x * 4 + sg_id) * 2;
+    device const UniqueExp8* tp = tiles + tg_id.y;
+    uint eid = tp->eid, t0 = tp->tok[0], sl0 = tp->slot[0];
+    uint g_sub = lid >> 2, w_sub = lid & 3;
+    uint64_t ew = uint64_t(eid) * (512 * 384) + uint64_t(row0) * 384;
+    uint64_t es = uint64_t(eid) * (512 * 32)  + uint64_t(row0) * 32;
+    device const half* xr = x_h + uint64_t(t0) * 2048;
+
+    float g0 = 0, u0 = 0, g1 = 0, u1 = 0;
+    for (uint g = g_sub; g < 32; g += 8) {
+        uint kb = g * 64 + w_sub * 16, wc = g * 12 + w_sub * 3;
+        device const half4* xp = (device const half4*)(xr + kb);
+        half4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+        half4 xs = (x0 + x1) + (x2 + x3);
+        float sx = float(xs.x + xs.y) + float(xs.z + xs.w);
+
+        half4 mg0 = dot_q6_16(Wg + ew + wc, x0, x1, x2, x3);
+        g0 = fma(bf16_to_f32(Sg[es + g]), float(mg0.x+mg0.y)+float(mg0.z+mg0.w), fma(bf16_to_f32(Bg[es + g]), sx, g0));
+
+        half4 mu0 = dot_q6_16(Wu + ew + wc, x0, x1, x2, x3);
+        u0 = fma(bf16_to_f32(Su[es + g]), float(mu0.x+mu0.y)+float(mu0.z+mu0.w), fma(bf16_to_f32(Bu[es + g]), sx, u0));
+
+        half4 mg1 = dot_q6_16(Wg + ew + 384 + wc, x0, x1, x2, x3);
+        g1 = fma(bf16_to_f32(Sg[es + 32 + g]), float(mg1.x+mg1.y)+float(mg1.z+mg1.w), fma(bf16_to_f32(Bg[es + 32 + g]), sx, g1));
+
+        half4 mu1 = dot_q6_16(Wu + ew + 384 + wc, x0, x1, x2, x3);
+        u1 = fma(bf16_to_f32(Su[es + 32 + g]), float(mu1.x+mu1.y)+float(mu1.z+mu1.w), fma(bf16_to_f32(Bu[es + 32 + g]), sx, u1));
+    }
+    g0 = simd_sum(g0); u0 = simd_sum(u0); g1 = simd_sum(g1); u1 = simd_sum(u1);
+    if (lid == 0) {
+        uint64_t ob = uint64_t(t0) * (9 * 512) + uint64_t(sl0) * 512 + row0;
+        moe_act[ob]     = half(fast_silu(g0) * u0);
+        moe_act[ob + 1] = half(fast_silu(g1) * u1);
+    }
+}
+
+//    d2-Q6) Lean multi-token (cnt>=2) Gate + Up + SwiGLU (Q6): Indirect Grid (64, n_cm, 1) x 128t
+kernel void moe_verify_gu_q6(
+    device const half*       x_h     [[buffer(0)]],
+    device const UniqueExp8* tiles   [[buffer(1)]], // tiles[64..64+n_cm-1]
+    device const uint*       Wg      [[buffer(2)]],
+    device const ushort*     Sg      [[buffer(3)]],
+    device const ushort*     Bg      [[buffer(4)]],
+    device const uint*       Wu      [[buffer(5)]],
+    device const ushort*     Su      [[buffer(6)]],
+    device const ushort*     Bu      [[buffer(7)]],
+    device half*             moe_act [[buffer(8)]],
+    uint2 tg_id                      [[threadgroup_position_in_grid]],
+    uint sg_id                       [[simdgroup_index_in_threadgroup]],
+    uint lid                         [[thread_index_in_simdgroup]])
+{
+    uint row0 = (tg_id.x * 4 + sg_id) * 2;
+    device const UniqueExp8* tp = tiles + 64 + tg_id.y;
+    uint eid = tp->eid, cnt = tp->cnt;
+    uint g_sub = lid >> 2, w_sub = lid & 3;
+    uint64_t ew = uint64_t(eid) * (512 * 384) + uint64_t(row0) * 384;
+    uint64_t es = uint64_t(eid) * (512 * 32)  + uint64_t(row0) * 32;
+
+    for (uint base = 0; base < cnt; base += 2) {
+        uint t0 = tp->tok[base];
+        bool has1 = (base + 1 < cnt);
+        uint t1 = has1 ? tp->tok[base + 1] : t0;
+        float g00 = 0, u00 = 0, g10 = 0, u10 = 0;
+        float g01 = 0, u01 = 0, g11 = 0, u11 = 0;
+        for (uint g = g_sub; g < 32; g += 8) {
+            uint kb = g * 64 + w_sub * 16, wc = g * 12 + w_sub * 3;
+            device const uint* pg0 = Wg + ew + wc;
+            device const uint* pu0 = Wu + ew + wc;
+            device const uint* pg1 = Wg + ew + 384 + wc;
+            device const uint* pu1 = Wu + ew + 384 + wc;
+            half4 g0v0, g0v1, g0v2, g0v3, u0v0, u0v1, u0v2, u0v3;
+            half4 g1v0, g1v1, g1v2, g1v3, u1v0, u1v1, u1v2, u1v3;
+            unpack_q6_16(pg0[0], pg0[1], pg0[2], g0v0, g0v1, g0v2, g0v3);
+            unpack_q6_16(pu0[0], pu0[1], pu0[2], u0v0, u0v1, u0v2, u0v3);
+            unpack_q6_16(pg1[0], pg1[1], pg1[2], g1v0, g1v1, g1v2, g1v3);
+            unpack_q6_16(pu1[0], pu1[1], pu1[2], u1v0, u1v1, u1v2, u1v3);
+            float sg0 = bf16_to_f32(Sg[es + g]),      bg0 = bf16_to_f32(Bg[es + g]);
+            float su0 = bf16_to_f32(Su[es + g]),      bu0 = bf16_to_f32(Bu[es + g]);
+            float sg1 = bf16_to_f32(Sg[es + 32 + g]), bg1 = bf16_to_f32(Bg[es + 32 + g]);
+            float su1 = bf16_to_f32(Su[es + 32 + g]), bu1 = bf16_to_f32(Bu[es + 32 + g]);
+
+            #define DO2_GU6(tx, ag0, au0, ag1, au1) { \
+                device const half4* xp = (device const half4*)(x_h + uint64_t(tx) * 2048 + kb); \
+                half4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3]; \
+                half4 xs = (x0 + x1) + (x2 + x3); float sx = float(xs.x + xs.y) + float(xs.z + xs.w); \
+                half4 m; \
+                m = fma(x0, g0v0, fma(x1, g0v1, fma(x2, g0v2, x3 * g0v3))); \
+                ag0 = fma(sg0, float(m.x + m.y) + float(m.z + m.w), fma(bg0, sx, ag0)); \
+                m = fma(x0, u0v0, fma(x1, u0v1, fma(x2, u0v2, x3 * u0v3))); \
+                au0 = fma(su0, float(m.x + m.y) + float(m.z + m.w), fma(bu0, sx, au0)); \
+                m = fma(x0, g1v0, fma(x1, g1v1, fma(x2, g1v2, x3 * g1v3))); \
+                ag1 = fma(sg1, float(m.x + m.y) + float(m.z + m.w), fma(bg1, sx, ag1)); \
+                m = fma(x0, u1v0, fma(x1, u1v1, fma(x2, u1v2, x3 * u1v3))); \
+                au1 = fma(su1, float(m.x + m.y) + float(m.z + m.w), fma(bu1, sx, au1)); \
+            }
+            DO2_GU6(t0, g00, u00, g10, u10);
+            if (has1) { DO2_GU6(t1, g01, u01, g11, u11); }
+            #undef DO2_GU6
+        }
+        g00 = simd_sum(g00); u00 = simd_sum(u00); g10 = simd_sum(g10); u10 = simd_sum(u10);
+        if (lid == 0) {
+            uint64_t ob = uint64_t(t0) * (9 * 512) + uint64_t(tp->slot[base]) * 512 + row0;
+            moe_act[ob]     = half(fast_silu(g00) * u00);
+            moe_act[ob + 1] = half(fast_silu(g10) * u10);
+        }
+        if (has1) {
+            g01 = simd_sum(g01); u01 = simd_sum(u01); g11 = simd_sum(g11); u11 = simd_sum(u11);
+            if (lid == 0) {
+                uint64_t ob = uint64_t(t1) * (9 * 512) + uint64_t(tp->slot[base + 1]) * 512 + row0;
+                moe_act[ob]     = half(fast_silu(g01) * u01);
+                moe_act[ob + 1] = half(fast_silu(g11) * u11);
+            }
+        }
+    }
+}
+
+//    e-Q6) Peak-BW Unique-expert grouped Down (Q6): Indirect Grid (128, n_all, 1) x 128t (4 SGs, 4 rows/SG)
+kernel void moe_verify_dn_q6(
+    device const half*       moe_act  [[buffer(0)]], // [M, 9, 512]
+    device const UniqueExp8* tiles    [[buffer(1)]], // tiles[128..128+n_all-1]
+    device const float*      top_w    [[buffer(2)]], // [M, 8]
+    device const uint*       Wd       [[buffer(3)]], // [256, 2048, 96]
+    device const ushort*     Sd       [[buffer(4)]], // [256, 2048, 8]
+    device const ushort*     Bd       [[buffer(5)]],
+    device float*            slot_out [[buffer(6)]], // [M, 8, 2048]
+    uint2 tg_id                       [[threadgroup_position_in_grid]], // (128, n_all)
+    uint sg_id                        [[simdgroup_index_in_threadgroup]],
+    uint lid                          [[thread_index_in_simdgroup]])
+{
+    uint row0 = (tg_id.x * 4 + sg_id) * 4;
+    device const UniqueExp8* tp = tiles + 128 + tg_id.y;
+    uint eid = tp->eid, cnt = tp->cnt;
+    uint g = lid >> 2, kb = lid * 16, wc = lid * 3;
+    uint64_t ew_base = uint64_t(eid) * (2048 * 96) + uint64_t(row0) * 96 + wc;
+    uint64_t es_base = uint64_t(eid) * (2048 * 8)  + uint64_t(row0) * 8  + g;
+
+    half4 r0v0, r0v1, r0v2, r0v3, r1v0, r1v1, r1v2, r1v3;
+    half4 r2v0, r2v1, r2v2, r2v3, r3v0, r3v1, r3v2, r3v3;
+    device const uint* p0 = Wd + ew_base;
+    device const uint* p1 = Wd + ew_base + 96;
+    device const uint* p2 = Wd + ew_base + 192;
+    device const uint* p3 = Wd + ew_base + 288;
+    unpack_q6_16(p0[0], p0[1], p0[2], r0v0, r0v1, r0v2, r0v3);
+    unpack_q6_16(p1[0], p1[1], p1[2], r1v0, r1v1, r1v2, r1v3);
+    unpack_q6_16(p2[0], p2[1], p2[2], r2v0, r2v1, r2v2, r2v3);
+    unpack_q6_16(p3[0], p3[1], p3[2], r3v0, r3v1, r3v2, r3v3);
+    float s0 = bf16_to_f32(Sd[es_base]),      b0 = bf16_to_f32(Bd[es_base]);
+    float s1 = bf16_to_f32(Sd[es_base + 8]),  b1 = bf16_to_f32(Bd[es_base + 8]);
+    float s2 = bf16_to_f32(Sd[es_base + 16]), b2 = bf16_to_f32(Bd[es_base + 16]);
+    float s3 = bf16_to_f32(Sd[es_base + 24]), b3 = bf16_to_f32(Bd[es_base + 24]);
+
+    for (uint k = 0; k < cnt; ++k) {
+        uint m = tp->tok[k], sl = tp->slot[k];
+        device const half4* xp = (device const half4*)(moe_act + uint64_t(m) * (9 * 512) + uint64_t(sl) * 512 + kb);
+        half4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+        half4 xs = (x0 + x1) + (x2 + x3);
+        float sx = float(xs.x + xs.y) + float(xs.z + xs.w);
+
+        half4 m0 = fma(x0, r0v0, fma(x1, r0v1, fma(x2, r0v2, x3 * r0v3)));
+        half4 m1 = fma(x0, r1v0, fma(x1, r1v1, fma(x2, r1v2, x3 * r1v3)));
+        half4 m2 = fma(x0, r2v0, fma(x1, r2v1, fma(x2, r2v2, x3 * r2v3)));
+        half4 m3 = fma(x0, r3v0, fma(x1, r3v1, fma(x2, r3v2, x3 * r3v3)));
+        float t0 = simd_sum(s0 * (float(m0.x + m0.y) + float(m0.z + m0.w)) + b0 * sx);
+        float t1 = simd_sum(s1 * (float(m1.x + m1.y) + float(m1.z + m1.w)) + b1 * sx);
+        float t2 = simd_sum(s2 * (float(m2.x + m2.y) + float(m2.z + m2.w)) + b2 * sx);
+        float t3 = simd_sum(s3 * (float(m3.x + m3.y) + float(m3.z + m3.w)) + b3 * sx);
+        if (lid == 0) {
+            float ew = top_w[m * 8 + sl];
+            uint64_t ob = uint64_t(m) * (8 * 2048) + uint64_t(sl) * 2048 + row0;
+            *(device float4*)(slot_out + ob) = float4(t0, t1, t2, t3) * ew;
+        }
+    }
+}
+
 //    f) Shared expert Down + 8-slot Reduce + HC Inject: Grid 128 TGs x 128t (4 SGs, 4 rows/SG -> float4 coalesced!)
 kernel void moe_shared_smallm_dn_reduce_hc_q8(
     device const half*   moe_act  [[buffer(0)]], // [M, 9, 512]

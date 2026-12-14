@@ -147,6 +147,7 @@ public:
     std::unordered_map<std::string, std::string> weight_map;
     std::string model_prefix = "model"; // "model" or "language_model.model"
     bool moe_is_q4 = false;
+    int  moe_bits = 8;
     bool lm_head_is_q6 = false;
     bool delta_norms = false;
 
