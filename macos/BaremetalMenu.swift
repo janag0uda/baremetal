@@ -93,6 +93,7 @@ final class BaremetalViewModel: ObservableObject {
     @Published var pleRam: Bool = true
     @Published var kvInt8: Bool = false
     @Published var mtpK: Int = 3
+    @Published var autoRestart: Bool = true
 
     // Quick test prompt
     @Published var quickPrompt: String = ""
@@ -127,12 +128,38 @@ final class BaremetalViewModel: ObservableObject {
     var launchAgentErrLogPath: String {
         "\(FileManager.default.homeDirectoryForCurrentUser.path)/Library/Logs/qwen4flash-server.err.log"
     }
+    var noAutoRestartFlagPath: String {
+        "\(FileManager.default.homeDirectoryForCurrentUser.path)/.baremetal-no-autorestart"
+    }
     var logPath: String { "/tmp/baremetal-menu-server.log" }
     var baseURL: String { "http://127.0.0.1:\(port)" }
 
     init() {
+        autoRestart = !FileManager.default.fileExists(atPath: noAutoRestartFlagPath)
         scanModels()
         startPolling()
+    }
+
+    func setAutoRestart(_ enabled: Bool) {
+        autoRestart = enabled
+        let flagPath = noAutoRestartFlagPath
+        let plistPath = launchAgentPlistPath
+        if enabled {
+            try? FileManager.default.removeItem(atPath: flagPath)
+            Self.setLaunchAgentKeepAlive(plistPath: plistPath, keepAlive: true)
+            if !isOnline {
+                statusNote = "Auto-Restart ON — starting baremetal..."
+                startOrSwitchServer()
+            } else {
+                statusNote = "Auto-Restart ON (60s watchdog active)"
+            }
+        } else {
+            FileManager.default.createFile(atPath: flagPath, contents: Data("paused\n".utf8))
+            Self.setLaunchAgentKeepAlive(plistPath: plistPath, keepAlive: false)
+            statusNote = isOnline
+                ? "Auto-Restart OFF — click Stop to free GPU/RAM"
+                : "Auto-Restart OFF (GPU/RAM free)"
+        }
     }
 
     func startPolling() {
@@ -331,7 +358,8 @@ final class BaremetalViewModel: ObservableObject {
                     binaryPath: bin,
                     args: args,
                     workingDir: root,
-                    errLogPath: errLog
+                    errLogPath: errLog,
+                    keepAlive: !FileManager.default.fileExists(atPath: "\(FileManager.default.homeDirectoryForCurrentUser.path)/.baremetal-no-autorestart")
                 )
                 await MainActor.run {
                     if let err = errMsg {
@@ -394,7 +422,10 @@ final class BaremetalViewModel: ObservableObject {
             await MainActor.run {
                 self?.isOnline = false
                 self?.health = nil
-                self?.statusNote = "Stopped server on :\(pPort)"
+                let paused = (self?.autoRestart == false)
+                self?.statusNote = paused
+                    ? "Stopped — GPU/RAM freed (Auto-Restart OFF)"
+                    : "Stopped — Auto-Restart ON (restarts within 60s)"
             }
             try? await Task.sleep(nanoseconds: 300_000_000)
             await self?.pollOnce()
@@ -441,13 +472,26 @@ final class BaremetalViewModel: ObservableObject {
         _ = runShell(script)
     }
 
+    nonisolated private static func setLaunchAgentKeepAlive(plistPath: String, keepAlive: Bool) {
+        let url = URL(fileURLWithPath: plistPath)
+        guard let data = try? Data(contentsOf: url),
+              var dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
+            return
+        }
+        dict["KeepAlive"] = keepAlive
+        if let outData = try? PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0) {
+            try? outData.write(to: url, options: .atomic)
+        }
+    }
+
     nonisolated private static func updateAndBootstrapLaunchAgent(
         plistPath: String,
         label: String,
         binaryPath: String,
         args: [String],
         workingDir: String,
-        errLogPath: String
+        errLogPath: String,
+        keepAlive: Bool
     ) -> String? {
         let url = URL(fileURLWithPath: plistPath)
         var dict: [String: Any] = [:]
@@ -462,7 +506,7 @@ final class BaremetalViewModel: ObservableObject {
         dict["WorkingDirectory"] = workingDir
         dict["EnvironmentVariables"] = ["HOME": home]
         dict["RunAtLoad"] = true
-        dict["KeepAlive"] = true
+        dict["KeepAlive"] = keepAlive
         dict["ThrottleInterval"] = 5
         dict["StandardOutPath"] = "\(home)/Library/Logs/qwen4flash-server.log"
         dict["StandardErrorPath"] = errLogPath
@@ -769,6 +813,54 @@ struct BaremetalPopoverView: View {
                         .cornerRadius(6)
                 }
             }
+
+            // Quick Auto-Restart & Power Strip (one-click pause for Blender / GPU work)
+            HStack(spacing: 8) {
+                Image(systemName: vm.autoRestart ? "arrow.triangle.2.circlepath" : "pause.circle.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(vm.autoRestart ? BMTheme.green : BMTheme.accent)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Auto-Restart Watchdog")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(BMTheme.textPrimary)
+                    Text(vm.autoRestart ? "Keeps engine alive every 60s" : "Paused — stays off when stopped")
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundColor(BMTheme.textMuted)
+                }
+                Spacer()
+                Toggle("", isOn: Binding(
+                    get: { vm.autoRestart },
+                    set: { vm.setAutoRestart($0) }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .tint(BMTheme.green)
+
+                Button(action: {
+                    if vm.isOnline {
+                        if vm.autoRestart { vm.setAutoRestart(false) }
+                        vm.stopServer()
+                    } else {
+                        vm.startOrSwitchServer()
+                    }
+                }) {
+                    Text(vm.isOnline ? "Quit Engine" : "Start")
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(vm.isOnline ? Color.red.opacity(0.22) : BMTheme.accent)
+                        .foregroundColor(vm.isOnline ? Color(red: 1.0, green: 0.48, blue: 0.48) : .black)
+                        .cornerRadius(6)
+                }
+                .buttonStyle(.plain)
+                .help(vm.isOnline ? "Pauses Auto-Restart and stops baremetal to free GPU/RAM" : "Start baremetal server")
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(BMTheme.card)
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(BMTheme.border, lineWidth: 1))
+            .cornerRadius(10)
 
             // Collapsible Model Switcher & Server Controls
             DisclosureGroup(isExpanded: $showControls) {

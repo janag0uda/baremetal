@@ -13,6 +13,7 @@ SLACK_LABEL="com.local.pi-slack-bridge"
 SLACK_PLIST="$HOME/Library/LaunchAgents/${SLACK_LABEL}.plist"
 SLACK_HEALTH="$HOME/.pi/agent/slack-bridge/health.json"
 SWITCH_LOCK="/tmp/baremetal-switching.lock"
+NO_AUTORESTART_FLAG="$HOME/.baremetal-no-autorestart"
 LOG_FILE="$HOME/Library/Logs/baremetal-watchdog.log"
 
 ts() { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
@@ -25,7 +26,10 @@ fi
 
 # --- 1. Check baremetal (:8081) ---
 SKIP_BM=0
-if [ -f "$SWITCH_LOCK" ]; then
+if [ -f "$NO_AUTORESTART_FLAG" ]; then
+  SKIP_BM=1
+fi
+if [ "$SKIP_BM" -eq 0 ] && [ -f "$SWITCH_LOCK" ]; then
   LOCK_AGE=$(( $(date +%s) - $(stat -f %m "$SWITCH_LOCK" 2>/dev/null || echo 0) ))
   if [ "$LOCK_AGE" -lt 90 ]; then
     SKIP_BM=1
