@@ -151,8 +151,10 @@ static inline std::string trim_ws(const std::string& s) {
 
 static inline std::string trim_newlines(const std::string& s) {
     size_t a = 0, b = s.size();
-    if (a < b && s[a] == '\n') ++a;
-    if (b > a && s[b - 1] == '\n') --b;
+    if (a + 1 < b && s[a] == '\r' && s[a + 1] == '\n') a += 2;
+    else if (a < b && s[a] == '\n') ++a;
+    if (b >= a + 2 && s[b - 2] == '\r' && s[b - 1] == '\n') b -= 2;
+    else if (b > a && s[b - 1] == '\n') --b;
     return s.substr(a, b - a);
 }
 
@@ -192,18 +194,132 @@ struct ParsedToolCall {
     std::string arguments_json;
 };
 
+// Map: tool_name -> (param_name -> expected JSON schema type: "string"|"integer"|"number"|"boolean"|"object"|"array")
+using ToolSchemaMap = std::unordered_map<std::string, std::unordered_map<std::string, std::string>>;
+
+static inline ToolSchemaMap build_tool_schema_map(const JsonValue& req) {
+    ToolSchemaMap out;
+    if (!req.is_obj() || !req.contains("tools") || !req["tools"].is_arr()) return out;
+    for (const auto& raw_tool : req["tools"].arr) {
+        if (!raw_tool.is_obj()) continue;
+        const JsonValue& fn = (raw_tool.contains("function") && raw_tool["function"].is_obj())
+                              ? raw_tool["function"] : raw_tool;
+        if (!fn.contains("name") || !fn["name"].is_str()) continue;
+        const std::string& tname = fn["name"].as_str();
+        if (!fn.contains("parameters") || !fn["parameters"].is_obj()) continue;
+        const JsonValue& params = fn["parameters"];
+        if (!params.contains("properties") || !params["properties"].is_obj()) continue;
+        auto& pmap = out[tname];
+        for (const auto& kv : params["properties"].obj) {
+            if (!kv.second.is_obj() || !kv.second.contains("type")) continue;
+            const JsonValue& tv = kv.second["type"];
+            if (tv.is_str()) {
+                pmap[kv.first] = tv.as_str();
+            } else if (tv.is_arr()) {
+                // Handle union types like ["string", "null"] -> pick first non-null type
+                for (const auto& item : tv.arr) {
+                    if (item.is_str() && item.as_str() != "null") {
+                        pmap[kv.first] = item.as_str();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+static inline std::string lookup_param_type(const ToolSchemaMap* schemas,
+                                            const std::string& tool_name,
+                                            const std::string& param_name) {
+    if (!schemas) return "";
+    auto tit = schemas->find(tool_name);
+    if (tit == schemas->end()) return "";
+    auto pit = tit->second.find(param_name);
+    return (pit == tit->second.end()) ? "" : pit->second;
+}
+
+static inline std::string serialize_tool_param_value(const std::string& raw_val,
+                                                     const std::string& expected_type) {
+    // 1. If the tool's JSON Schema declares this parameter as a string, ALWAYS JSON-escape as a string!
+    if (expected_type == "string") {
+        return "\"" + json_escape(raw_val) + "\"";
+    }
+
+    std::string trimmed = trim_ws(raw_val);
+    if (trimmed.empty()) {
+        return "\"\"";
+    }
+
+    // 2. Schema-guided strict coercion for non-string types
+    if (expected_type == "boolean") {
+        if (trimmed == "true" || trimmed == "false") return trimmed;
+        return "\"" + json_escape(raw_val) + "\"";
+    }
+    if (expected_type == "integer" || expected_type == "number") {
+        try {
+            JsonValue jv = JsonParser::parse_strict(trimmed);
+            if (jv.type == JsonValue::Int || jv.type == JsonValue::Double) {
+                return json_dump(jv);
+            }
+        } catch (...) {}
+        return "\"" + json_escape(raw_val) + "\"";
+    }
+    if (expected_type == "object" || expected_type == "array") {
+        try {
+            JsonValue jv = JsonParser::parse_strict(trimmed);
+            if ((expected_type == "object" && jv.type == JsonValue::Object) ||
+                (expected_type == "array"  && jv.type == JsonValue::Array)) {
+                return json_dump(jv);
+            }
+        } catch (...) {}
+        return "\"" + json_escape(raw_val) + "\"";
+    }
+
+    // 3. No schema provided: ONLY coerce if the ENTIRE trimmed value is strictly valid non-string JSON
+    //    (rejects YAML frontmatter "---\n...", numbered markdown "1. ...", etc. via parse_strict!).
+    if (trimmed == "true" || trimmed == "false" || trimmed == "null" ||
+        trimmed[0] == '{' || trimmed[0] == '[' ||
+        (trimmed[0] >= '0' && trimmed[0] <= '9') || trimmed[0] == '-') {
+        try {
+            JsonValue jv = JsonParser::parse_strict(trimmed);
+            if (jv.type != JsonValue::String) {
+                return json_dump(jv);
+            }
+        } catch (...) {}
+    }
+    return "\"" + json_escape(raw_val) + "\"";
+}
+
 // Parse Qwen XML <tool_call><function=NAME><parameter=K>\nV\n</parameter></function></tool_call>
 // with fallback to JSON {"name": ..., "arguments": ...}.
-static inline bool parse_qwen_tool_call(const std::string& block, int call_idx, ParsedToolCall& out) {
+static inline bool parse_qwen_tool_call(const std::string& block, int call_idx, ParsedToolCall& out,
+                                        const ToolSchemaMap* schemas = nullptr) {
     size_t fn_pos = block.find("<function=");
     if (fn_pos == std::string::npos) {
         try {
-            JsonValue j = JsonParser::parse(trim_ws(block));
+            JsonValue j = JsonParser::parse_strict(trim_ws(block));
             if (j.is_obj() && j.contains("name") && j["name"].is_str()) {
                 out.id = "call_bm_" + std::to_string(call_idx);
                 out.name = j["name"].as_str();
                 if (j.contains("arguments")) {
-                    out.arguments_json = j["arguments"].is_str() ? j["arguments"].as_str() : json_dump(j["arguments"]);
+                    if (j["arguments"].is_str()) {
+                        out.arguments_json = j["arguments"].as_str();
+                    } else if (j["arguments"].is_obj() && schemas) {
+                        // Enforce string schema types on JSON-formatted tool calls too
+                        JsonValue coerced = j["arguments"];
+                        for (auto& kv : coerced.obj) {
+                            if (lookup_param_type(schemas, out.name, kv.first) == "string" && !kv.second.is_str()) {
+                                JsonValue sv;
+                                sv.type = JsonValue::String;
+                                sv.s = json_dump(kv.second);
+                                kv.second = std::move(sv);
+                            }
+                        }
+                        out.arguments_json = json_dump(coerced);
+                    } else {
+                        out.arguments_json = json_dump(j["arguments"]);
+                    }
                 } else {
                     out.arguments_json = "{}";
                 }
@@ -231,25 +347,8 @@ static inline bool parse_qwen_tool_call(const std::string& block, int call_idx, 
         if (p_end == std::string::npos) p_end = block.size();
 
         std::string raw_val = trim_newlines(block.substr(p_gt + 1, p_end - (p_gt + 1)));
-        std::string trimmed = trim_ws(raw_val);
-
-        std::string json_val;
-        bool parsed_as_json = false;
-        if (!trimmed.empty() &&
-            (trimmed == "true" || trimmed == "false" || trimmed == "null" ||
-             trimmed[0] == '{' || trimmed[0] == '[' ||
-             (trimmed[0] >= '0' && trimmed[0] <= '9') || trimmed[0] == '-')) {
-            try {
-                JsonValue jv = JsonParser::parse(trimmed);
-                if (jv.type != JsonValue::String) {
-                    json_val = json_dump(jv);
-                    parsed_as_json = true;
-                }
-            } catch (...) {}
-        }
-        if (!parsed_as_json) {
-            json_val = "\"" + json_escape(raw_val) + "\"";
-        }
+        std::string expected_type = lookup_param_type(schemas, out.name, pname);
+        std::string json_val = serialize_tool_param_value(raw_val, expected_type);
 
         if (!first) args += ",";
         first = false;
@@ -755,6 +854,7 @@ class HttpServer {
         std::string effort = normalize_effort(req);
         bool enable_thinking = (effort != "off");
         bool has_tools = req.contains("tools") && req["tools"].is_arr() && !req["tools"].arr.empty();
+        ToolSchemaMap tool_schemas = has_tools ? build_tool_schema_map(req) : ToolSchemaMap{};
 
         const QwenTokenizer& tok = engine_->tokenizer();
 
@@ -923,7 +1023,7 @@ class HttpServer {
                         std::string rest = tool_buf.substr(end_pos + END_TC.size());
                         tool_buf.clear();
                         ParsedToolCall tc;
-                        if (parse_qwen_tool_call(block, (int)parsed_tools.size(), tc)) {
+                        if (parse_qwen_tool_call(block, (int)parsed_tools.size(), tc, &tool_schemas)) {
                             if (!emit_tool_call(tc, (int)parsed_tools.size())) return false;
                         }
                         parse_buf = rest;
@@ -932,7 +1032,7 @@ class HttpServer {
                     }
                     if (flush_all && !tool_buf.empty()) {
                         ParsedToolCall tc;
-                        if (parse_qwen_tool_call(tool_buf, (int)parsed_tools.size(), tc)) {
+                        if (parse_qwen_tool_call(tool_buf, (int)parsed_tools.size(), tc, &tool_schemas)) {
                             if (!emit_tool_call(tc, (int)parsed_tools.size())) return false;
                         }
                         tool_buf.clear();

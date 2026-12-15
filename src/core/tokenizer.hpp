@@ -86,66 +86,202 @@ class QwenTokenizer {
         }
     }
 
-    // Simple fast GPT-2 / Qwen pre-tokenizer splitter (handles spaces, contractions, words, digits, punctuation)
+    // Decode one UTF-8 codepoint at text[i], advancing `next_i`.
+    static inline uint32_t next_utf8_cp(const std::string& text, size_t i, size_t& next_i) {
+        size_t n = text.size();
+        unsigned char c0 = (unsigned char)text[i];
+        if (c0 < 0x80) { next_i = i + 1; return c0; }
+        if ((c0 & 0xE0) == 0xC0 && i + 1 < n) {
+            next_i = i + 2;
+            return ((uint32_t)(c0 & 0x1F) << 6) | ((uint32_t)text[i + 1] & 0x3F);
+        }
+        if ((c0 & 0xF0) == 0xE0 && i + 2 < n) {
+            next_i = i + 3;
+            return ((uint32_t)(c0 & 0x0F) << 12) | (((uint32_t)text[i + 1] & 0x3F) << 6) | ((uint32_t)text[i + 2] & 0x3F);
+        }
+        if ((c0 & 0xF8) == 0xF0 && i + 3 < n) {
+            next_i = i + 4;
+            return ((uint32_t)(c0 & 0x07) << 18) | (((uint32_t)text[i + 1] & 0x3F) << 12) |
+                   (((uint32_t)text[i + 2] & 0x3F) << 6) | ((uint32_t)text[i + 3] & 0x3F);
+        }
+        next_i = i + 1;
+        return c0;
+    }
+
+    static inline bool is_ascii_letter(uint32_t cp) {
+        return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
+    }
+    static inline bool is_digit_cp(uint32_t cp) {
+        return (cp >= '0' && cp <= '9') ||
+               (cp >= 0x0660 && cp <= 0x0669) || (cp >= 0x06F0 && cp <= 0x06F9) ||
+               (cp >= 0x0966 && cp <= 0x096F) || (cp >= 0x0CE6 && cp <= 0x0CEF) ||
+               (cp >= 0xFF10 && cp <= 0xFF19);
+    }
+    static inline bool is_ws_cp(uint32_t cp) {
+        return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\v' || cp == '\f' ||
+               cp == 0x00A0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) ||
+               cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000;
+    }
+    static inline bool is_non_letter_symbol_cp(uint32_t cp) {
+        // Common Unicode punctuation / symbol / emoji blocks (not \p{L} or \p{M})
+        if (cp < 0x80) return !is_ascii_letter(cp) && !is_digit_cp(cp) && !is_ws_cp(cp);
+        if ((cp >= 0x00A1 && cp <= 0x00BF && cp != 0x00AA && cp != 0x00B5 && cp != 0x00BA) ||
+            cp == 0x00D7 || cp == 0x00F7) return true;
+        if (cp >= 0x200B && cp <= 0x2BFF) return true; // General punctuation, arrows, math, box drawing, dingbats
+        if (cp >= 0x3001 && cp <= 0x303F) return true; // CJK punctuation
+        if (cp >= 0xFE00 && cp <= 0xFE6F) return true; // Variation selectors & small forms
+        if (cp >= 0xFF01 && cp <= 0xFF0F) return true; // Fullwidth punctuation
+        if (cp >= 0xFF1A && cp <= 0xFF20) return true;
+        if (cp >= 0xFF3B && cp <= 0xFF40) return true;
+        if (cp >= 0xFF5B && cp <= 0xFF65) return true;
+        if (cp >= 0x1F000 && cp <= 0x1FFFF) return true; // Emoji & pictographs
+        return false;
+    }
+    static inline bool is_letter_or_mark_cp(uint32_t cp) {
+        if (cp < 0x80) return is_ascii_letter(cp);
+        if (is_ws_cp(cp) || is_digit_cp(cp) || is_non_letter_symbol_cp(cp)) return false;
+        return true;
+    }
+    static inline bool is_letter_only_cp(uint32_t cp) {
+        if (cp < 0x80) return is_ascii_letter(cp);
+        if (cp >= 0x0300 && cp <= 0x036F) return false; // Combining Diacritical Marks (\p{M})
+        return is_letter_or_mark_cp(cp);
+    }
+
+    // Exact Qwen3.8 / Qwen4 pre-tokenizer matching:
+    // (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
     static std::vector<std::string> pre_tokenize(const std::string& text) {
         std::vector<std::string> chunks;
         size_t i = 0, n = text.size();
-        auto is_letter = [](unsigned char c) {
-            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c >= 0x80;
-        };
-        auto is_digit = [](unsigned char c) { return c >= '0' && c <= '9'; };
-        auto is_space = [](unsigned char c) { return c == ' ' || c == '\t'; };
         while (i < n) {
-            unsigned char c = (unsigned char)text[i];
-            if (c == '\r' || c == '\n') {
-                size_t start = i;
-                while (i < n && (text[i] == '\r' || text[i] == '\n')) ++i;
-                chunks.push_back(text.substr(start, i - start));
-            } else if (is_digit(c)) {
-                // Qwen splits single digits!
-                chunks.push_back(text.substr(i, 1));
-                ++i;
-            } else if (is_space(c)) {
-                size_t start = i;
-                if (i + 1 < n && is_letter((unsigned char)text[i + 1])) {
-                    ++i;
-                    while (i < n && is_letter((unsigned char)text[i])) ++i;
-                    chunks.push_back(text.substr(start, i - start));
-                } else if (i + 1 < n && !is_space((unsigned char)text[i + 1]) && text[i + 1] != '\n' && text[i + 1] != '\r' && !is_digit((unsigned char)text[i + 1])) {
-                    ++i;
-                    while (i < n && !is_space((unsigned char)text[i]) && !is_letter((unsigned char)text[i]) && !is_digit((unsigned char)text[i]) && text[i] != '\n' && text[i] != '\r') ++i;
-                    chunks.push_back(text.substr(start, i - start));
-                } else {
-                    while (i < n && is_space((unsigned char)text[i])) ++i;
-                    if (i > start + 1 && i < n && text[i] != '\n' && text[i] != '\r') --i;
-                    chunks.push_back(text.substr(start, i - start));
+            size_t ni = i;
+            uint32_t cp = next_utf8_cp(text, i, ni);
+
+            // Branch 1: (?i:'s|'t|'re|'ve|'m|'ll|'d)
+            if (cp == '\'' && ni < n) {
+                char c1 = text[ni];
+                char lc1 = (c1 >= 'A' && c1 <= 'Z') ? (char)(c1 + 32) : c1;
+                if (lc1 == 's' || lc1 == 't' || lc1 == 'm' || lc1 == 'd') {
+                    chunks.push_back(text.substr(i, 2));
+                    i += 2;
+                    continue;
                 }
-            } else if (is_letter(c)) {
-                size_t start = i;
-                while (i < n && is_letter((unsigned char)text[i])) ++i;
-                chunks.push_back(text.substr(start, i - start));
-            } else {
-                // Contraction check ('s, 't, 're, 've, 'm, 'll, 'd)
-                if (c == '\'' && i + 1 < n) {
-                    char c1 = text[i + 1];
-                    if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd' || c1 == 'S' || c1 == 'T' || c1 == 'M' || c1 == 'D') {
-                        chunks.push_back(text.substr(i, 2));
-                        i += 2;
+                if (ni + 1 < n) {
+                    char c2 = text[ni + 1];
+                    char lc2 = (c2 >= 'A' && c2 <= 'Z') ? (char)(c2 + 32) : c2;
+                    if ((lc1 == 'r' && lc2 == 'e') || (lc1 == 'v' && lc2 == 'e') || (lc1 == 'l' && lc2 == 'l')) {
+                        chunks.push_back(text.substr(i, 3));
+                        i += 3;
                         continue;
                     }
-                    if (i + 2 < n) {
-                        std::string two = text.substr(i + 1, 2);
-                        if (two == "re" || two == "ve" || two == "ll" || two == "RE" || two == "VE" || two == "LL") {
-                            chunks.push_back(text.substr(i, 3));
-                            i += 3;
-                            continue;
-                        }
-                    }
                 }
-                size_t start = i;
-                while (i < n && !is_space((unsigned char)text[i]) && !is_letter((unsigned char)text[i]) && !is_digit((unsigned char)text[i]) && text[i] != '\n' && text[i] != '\r') ++i;
-                chunks.push_back(text.substr(start, i - start));
             }
+
+            // Branch 2: [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+            if (is_letter_or_mark_cp(cp)) {
+                size_t start = i;
+                i = ni;
+                while (i < n) {
+                    size_t ti = i;
+                    uint32_t tcp = next_utf8_cp(text, i, ti);
+                    if (!is_letter_or_mark_cp(tcp)) break;
+                    i = ti;
+                }
+                chunks.push_back(text.substr(start, i - start));
+                continue;
+            }
+            if (cp != '\r' && cp != '\n' && !is_letter_only_cp(cp) && !is_digit_cp(cp) && ni < n) {
+                size_t ni2 = ni;
+                uint32_t cp2 = next_utf8_cp(text, ni, ni2);
+                if (is_letter_or_mark_cp(cp2)) {
+                    size_t start = i;
+                    i = ni2;
+                    while (i < n) {
+                        size_t ti = i;
+                        uint32_t tcp = next_utf8_cp(text, i, ti);
+                        if (!is_letter_or_mark_cp(tcp)) break;
+                        i = ti;
+                    }
+                    chunks.push_back(text.substr(start, i - start));
+                    continue;
+                }
+            }
+
+            // Branch 3: \p{N} (single digit)
+            if (is_digit_cp(cp)) {
+                chunks.push_back(text.substr(i, ni - i));
+                i = ni;
+                continue;
+            }
+
+            // Branch 4:  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
+            auto is_punct_sym = [&](uint32_t c) {
+                return !is_ws_cp(c) && !is_letter_or_mark_cp(c) && !is_digit_cp(c);
+            };
+            bool branch4 = false;
+            size_t b4_pos = i;
+            if (cp == ' ' && ni < n) {
+                size_t ni2 = ni;
+                uint32_t cp2 = next_utf8_cp(text, ni, ni2);
+                if (is_punct_sym(cp2)) {
+                    branch4 = true;
+                    b4_pos = ni2;
+                }
+            } else if (is_punct_sym(cp)) {
+                branch4 = true;
+                b4_pos = ni;
+            }
+            if (branch4) {
+                size_t start = i;
+                i = b4_pos;
+                while (i < n) {
+                    size_t ti = i;
+                    uint32_t tcp = next_utf8_cp(text, i, ti);
+                    if (!is_punct_sym(tcp)) break;
+                    i = ti;
+                }
+                while (i < n && (text[i] == '\r' || text[i] == '\n')) ++i;
+                chunks.push_back(text.substr(start, i - start));
+                continue;
+            }
+
+            // Branches 5, 6, 7: whitespace runs (\s*[\r\n]+ | \s+(?!\S) | \s+)
+            if (is_ws_cp(cp)) {
+                size_t start = i;
+                size_t end_ws = ni;
+                size_t last_nl_end = (cp == '\r' || cp == '\n') ? ni : std::string::npos;
+                size_t prev_ws = i;
+                while (end_ws < n) {
+                    size_t ti = end_ws;
+                    uint32_t tcp = next_utf8_cp(text, end_ws, ti);
+                    if (!is_ws_cp(tcp)) break;
+                    prev_ws = end_ws;
+                    end_ws = ti;
+                    if (tcp == '\r' || tcp == '\n') last_nl_end = end_ws;
+                }
+                if (last_nl_end != std::string::npos) {
+                    // Branch 5: \s*[\r\n]+
+                    chunks.push_back(text.substr(start, last_nl_end - start));
+                    i = last_nl_end;
+                } else if (end_ws == n) {
+                    // Branch 6 at EOF: \s+(?!\S)
+                    chunks.push_back(text.substr(start, end_ws - start));
+                    i = end_ws;
+                } else if (prev_ws > start) {
+                    // Branch 6 before non-ws: leave last whitespace char for next token
+                    chunks.push_back(text.substr(start, prev_ws - start));
+                    i = prev_ws;
+                } else {
+                    // Branch 7: single whitespace char before digit/etc.
+                    chunks.push_back(text.substr(start, end_ws - start));
+                    i = end_ws;
+                }
+                continue;
+            }
+
+            // Fallback (unreachable)
+            chunks.push_back(text.substr(i, ni - i));
+            i = ni;
         }
         return chunks;
     }

@@ -129,18 +129,30 @@ class JsonParser {
     JsonValue parse_number() {
         const char* start = p_;
         bool is_float = false;
-        if (*p_ == '-') ++p_;
+        if (p_ < end_ && *p_ == '-') ++p_;
+        const char* int_start = p_;
         while (p_ < end_ && *p_ >= '0' && *p_ <= '9') ++p_;
+        if (p_ == int_start) {
+            throw std::runtime_error("JSON invalid number: missing digits");
+        }
         if (p_ < end_ && *p_ == '.') {
             is_float = true;
             ++p_;
+            const char* frac_start = p_;
             while (p_ < end_ && *p_ >= '0' && *p_ <= '9') ++p_;
+            if (p_ == frac_start) {
+                throw std::runtime_error("JSON invalid number: missing fraction digits");
+            }
         }
         if (p_ < end_ && (*p_ == 'e' || *p_ == 'E')) {
             is_float = true;
             ++p_;
             if (p_ < end_ && (*p_ == '+' || *p_ == '-')) ++p_;
+            const char* exp_start = p_;
             while (p_ < end_ && *p_ >= '0' && *p_ <= '9') ++p_;
+            if (p_ == exp_start) {
+                throw std::runtime_error("JSON invalid number: missing exponent digits");
+            }
         }
         std::string tmp(start, p_ - start);
         JsonValue v;
@@ -224,6 +236,18 @@ public:
     }
     static JsonValue parse(const std::string& str) {
         return parse(str.data(), str.size());
+    }
+    static JsonValue parse_strict(const char* data, size_t len) {
+        JsonParser parser{data, data + len};
+        JsonValue v = parser.parse_value();
+        parser.skip_ws();
+        if (parser.p_ != parser.end_) {
+            throw std::runtime_error("JSON trailing characters");
+        }
+        return v;
+    }
+    static JsonValue parse_strict(const std::string& str) {
+        return parse_strict(str.data(), str.size());
     }
 };
 

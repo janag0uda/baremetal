@@ -5,6 +5,7 @@ LDFLAGS  := -framework Metal -framework Foundation -framework ImageIO -framework
 
 TARGET   := baremetal
 TEST_BIN := test_kernels
+TOOL_TEST_BIN := test_tool_parser
 
 SRCS := src/main.mm \
         src/models/qwen4/weights.mm \
@@ -36,14 +37,18 @@ $(TARGET): $(SRCS) $(HDRS)
 $(TEST_BIN): src/tests/test_kernels.mm src/models/qwen4/kernels.metal src/models/qwen4/kernels_batch.metal src/models/qwen4/kernels_verify.metal src/models/qwen4/dflash2.metal
 	$(OBJCXX) $(CXXFLAGS) src/tests/test_kernels.mm -o $(TEST_BIN) $(LDFLAGS)
 
-test: $(TEST_BIN)
+$(TOOL_TEST_BIN): src/tests/test_tool_parser.mm src/core/json.hpp src/core/tokenizer.hpp src/core/http_server.hpp
+	$(OBJCXX) $(CXXFLAGS) src/tests/test_tool_parser.mm -o $(TOOL_TEST_BIN) -framework Foundation
+
+test: $(TEST_BIN) $(TOOL_TEST_BIN)
 	./$(TEST_BIN)
+	./$(TOOL_TEST_BIN)
 
 app:
 	./macos/build_menu_app.sh
 
 clean:
-	rm -f $(TARGET) $(TEST_BIN)
+	rm -f $(TARGET) $(TEST_BIN) $(TOOL_TEST_BIN)
 	rm -rf BaremetalMenu.app
 
 .PHONY: all test app clean
