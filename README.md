@@ -10,13 +10,13 @@ Point `baremetal` at a **Qwen4-35B-A3B** (text + images) or **Qwen3.8-Flash-Next
 
 ---
 
-### Live Dark-Mode Telemetry Replay
+### Benchmarks in Action
 
 <p align="center">
-  <img src="assets/demo.gif" alt="baremetal v2 live dark-mode benchmark replay" width="100%" />
+  <img src="assets/demo.gif" alt="baremetal benchmark demo" width="100%" />
 </p>
 
-> Full 1440×810 30 fps H.264 recording: [`assets/demo.mp4`](assets/demo.mp4) · Open interactive dashboard: [`showcase.html`](showcase.html)
+> Full recording: [`assets/demo.mp4`](assets/demo.mp4) · Interactive page: [`showcase.html`](showcase.html)
 
 ---
 
