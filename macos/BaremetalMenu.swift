@@ -637,7 +637,7 @@ struct BaremetalPopoverView: View {
                             .foregroundColor(BMTheme.accent)
                             .cornerRadius(4)
                     }
-                    Text("Apple Metal 3.0 · 127.0.0.1:\(vm.port)")
+                    Text("Apple Metal 3.0 · 127.0.0.1:\(String(vm.port))")
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundColor(BMTheme.textMuted)
                 }

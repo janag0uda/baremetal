@@ -19,6 +19,16 @@ In interleaved A-B-B-A runs on a single **M1 Ultra 128 GB (48 GPU cores)**, `bar
 
 ---
 
+### Native macOS Menu Bar App (`BaremetalMenu.app`)
+
+<p align="center">
+  <img src="assets/menu-app.png" alt="BaremetalMenu.app — native SwiftUI macOS menu bar monitor and model switcher" width="82%" />
+</p>
+
+Build & launch in one command (`make app && open BaremetalMenu.app`): live `tok/s` menu bar pill, active model & `MTLResidencySet` telemetry, unified memory gauge, decode sparkline, instant ping prompt, one-click **Auto-Restart Watchdog** pause / **Quit Engine** (to free GPU & RAM for Blender or heavy graphics work), and persistent model switching across `~/.mlx-serve/models`.
+
+---
+
 ### Highlights
 
 - **One binary. Two flagship MoE families.** Drop in `Qwen4-35B-A3B` (`8bit`, `oQ8e-mtp`, `oQ4e-mtp` with DFlash 2) or `Qwen3.8-Flash-Next` (`4bit`, `mixed-4-8bit` with MTP K=3 and zero-RAM SSD Engram) — `baremetal` inspects `config.json` and switches Metal pipelines, speculative drafters, and chat templates automatically with zero hot-path virtual overhead.
