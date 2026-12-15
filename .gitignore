@@ -1,5 +1,6 @@
 baremetal
 test_kernels
+test_tool_parser
 BaremetalMenu.app/
 *.o
 *.dSYM/
