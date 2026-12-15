@@ -2,10 +2,11 @@
   <img src="assets/gta-hero.png" alt="BAREMETAL v2 — Vice Metal Edition for Apple M1 Ultra" width="100%" />
 </p>
 
-**210.5 tokens per second on 8-bit Qwen4-35B-A3B. One M1 Ultra. One native binary. Zero frameworks.**
-`baremetal` compiles straight to Apple Metal 3.0 linking only Apple system frameworks (`Metal`, `Foundation`, `ImageIO`, `CoreGraphics`) — no Python runtime, no MLX graph dispatch, no background daemon bloat. Point it at a checkpoint and it auto-detects `qwen4_moe` (**Qwen4-35B-A3B**, with native 27-layer Metal vision) or `qwen4_exp` (**Qwen3.8-Flash-Next**) from `config.json` and runs specialized Apple7/M1 kernels straight on the metal.
+**210 tokens/sec on an M1 Ultra. One binary. No Python, no MLX, no frameworks.**
 
-In interleaved A-B-B-A runs on a single **M1 Ultra 128 GB (48 GPU cores)**, `baremetal v2` jumped **+14.2%** on raw 8-bit decode (`107.7 → 123.0 tok/s`), **+11.9%** on Q4-MoE chat (`125.6 → 140.7 tok/s`), and **+7.5%** on full 8-bit 256-token reasoning chat (`124.2 → 133.8 tok/s`), while hitting **210.5 tok/s** on 8-bit code generation and **68.0 tok/s** on 74.4 GB Qwen3.8-Flash-Next.
+I wanted to see how fast a single Mac Studio M1 Ultra could really run big local MoE models if you stripped away every layer of abstraction and wrote custom Metal shaders straight for the hardware.
+
+Point `baremetal` at a **Qwen4-35B-A3B** (text + images) or **Qwen3.8-Flash-Next** (74 GB) model folder and it just runs — hitting up to **210.5 tok/s** on 8-bit Qwen4 and **68 tok/s** on 74 GB Flash-Next. It serves an OpenAI-compatible API out of the box (with tool calling, thinking, and vision) and ships with a native macOS menu bar app so you can watch live speed, switch models, or free up your GPU in one click whenever you need it back.
 
 ---
 
