@@ -1007,6 +1007,382 @@ int main() {
             for (int i = 0; i < 128; ++i) ln_got[i] = (float)lh[i];
             check("NemoChonk LayerNorm (D=128)", ln_got.data(), ln_ref, 2e-3);
         }
+
+        // Test 16: NemoChonk GPU Exact 32-bit Radix Top-2048 DSA + Small-M Q8/BF16 + Grouped MXFP4 MoE
+        {
+            // 16a. Small-M Weight-Reuse Q8 GEMV (M=3, N=512, K=768)
+            {
+                const int M = 3, N = 512, K = 768;
+                auto qm = make_q8(N, K, rng, 0.05f);
+                std::vector<__fp16> xh((size_t)M * K);
+                for (auto& v : xh) v = (__fp16)(2.0f * udist(rng));
+                std::vector<double> ref((size_t)M * N, 0.0);
+                for (int m = 0; m < M; ++m)
+                    for (int r = 0; r < N; ++r)
+                        for (int k = 0; k < K; ++k)
+                            ref[(size_t)m * N + r] += qm.F[(size_t)r * K + k] * (double)(float)xh[(size_t)m * K + k];
+
+                id<MTLBuffer> bx = to_buf(xh.data(), xh.size() * 2);
+                id<MTLBuffer> bw = to_buf(qm.W.data(), qm.W.size() * 4);
+                id<MTLBuffer> bs = to_buf(qm.S.data(), qm.S.size() * 2);
+                id<MTLBuffer> bb = to_buf(qm.B.data(), qm.B.size() * 2);
+                id<MTLBuffer> bo = to_buf(nullptr, (size_t)M * N * 4);
+                uint32_t Nu = N, Ku = K, Mu = M, op = 0, os = N, oc = 0;
+                float cl = 16.0f;
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:nc_pso("nc_qgemv_q8_smallm")];
+                [enc setBuffer:bx offset:0 atIndex:0]; [enc setBuffer:bw offset:0 atIndex:1];
+                [enc setBuffer:bs offset:0 atIndex:2]; [enc setBuffer:bb offset:0 atIndex:3];
+                [enc setBuffer:bo offset:0 atIndex:4]; [enc setBytes:&Nu length:4 atIndex:5];
+                [enc setBytes:&Ku length:4 atIndex:6]; [enc setBytes:&Mu length:4 atIndex:7];
+                [enc setBytes:&op length:4 atIndex:8]; [enc setBytes:&cl length:4 atIndex:9];
+                [enc setBytes:&os length:4 atIndex:10]; [enc setBytes:&oc length:4 atIndex:11];
+                [enc dispatchThreadgroups:MTLSizeMake((N + 1) / 2, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                check("NemoChonk nc_qgemv_q8_smallm (M=3)", (const float*)[bo contents], ref, 3e-3);
+            }
+
+            // 16b. Small-M Weight-Reuse BF16 GEMV (M=3, N=128, K=512)
+            {
+                const int M = 3, N = 128, K = 512;
+                std::vector<__fp16> xh((size_t)M * K);
+                std::vector<uint16_t> wb((size_t)N * K);
+                for (auto& v : xh) v = (__fp16)udist(rng);
+                for (auto& v : wb) v = f32_to_bf16(0.2f * udist(rng));
+                std::vector<double> ref((size_t)M * N, 0.0);
+                for (int m = 0; m < M; ++m)
+                    for (int r = 0; r < N; ++r)
+                        for (int k = 0; k < K; ++k)
+                            ref[(size_t)m * N + r] += (double)bf16_to_f32(wb[(size_t)r * K + k]) * (double)(float)xh[(size_t)m * K + k];
+
+                id<MTLBuffer> bx = to_buf(xh.data(), xh.size() * 2);
+                id<MTLBuffer> bw = to_buf(wb.data(), wb.size() * 2);
+                id<MTLBuffer> bo = to_buf(nullptr, (size_t)M * N * 4);
+                uint32_t Nu = N, Ku = K, Mu = M;
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:nc_pso("nc_bf16_gemm_smallm")];
+                [enc setBuffer:bx offset:0 atIndex:0]; [enc setBuffer:bw offset:0 atIndex:1];
+                [enc setBuffer:bo offset:0 atIndex:2]; [enc setBytes:&Nu length:4 atIndex:3];
+                [enc setBytes:&Ku length:4 atIndex:4]; [enc setBytes:&Mu length:4 atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                check("NemoChonk nc_bf16_gemm_smallm (M=3)", (const float*)[bo contents], ref, 3e-3);
+            }
+
+            // 16c. Unique-Expert Grouped MXFP4 MoE + Fused Reduce+RMSNorm (M=3 with overlapping experts!)
+            {
+                const int M = 3, E = 32, L = 768, H = 256;
+                static const float e2m1_lut[16] = {
+                    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                   -0.0f,-0.5f,-1.0f,-1.5f,-2.0f,-3.0f,-4.0f,-6.0f
+                };
+                auto make_mxfp4 = [&](int rows, int cols, std::vector<uint32_t>& W, std::vector<uint8_t>& S, std::vector<double>& F) {
+                    int ng = cols / 32, ku = cols / 8;
+                    W.resize((size_t)E * rows * ku);
+                    S.resize((size_t)E * rows * ng);
+                    F.resize((size_t)E * rows * cols);
+                    std::uniform_int_distribution<int> nib(0, 15);
+                    std::uniform_int_distribution<int> expd(121, 124);
+                    for (int e = 0; e < E; ++e) {
+                        for (int r = 0; r < rows; ++r) {
+                            for (int g = 0; g < ng; ++g) {
+                                uint8_t se = (uint8_t)expd(rng);
+                                S[((size_t)e * rows + r) * ng + g] = se;
+                                uint32_t sb = (uint32_t)se << 23;
+                                float sf; std::memcpy(&sf, &sb, 4);
+                                for (int w = 0; w < 4; ++w) {
+                                    uint32_t pack = 0;
+                                    for (int j = 0; j < 8; ++j) {
+                                        int code = nib(rng);
+                                        pack |= ((uint32_t)code << (j * 4));
+                                        F[((size_t)e * rows + r) * cols + g * 32 + w * 8 + j] = (double)e2m1_lut[code] * (double)sf;
+                                    }
+                                    W[((size_t)e * rows + r) * ku + g * 4 + w] = pack;
+                                }
+                            }
+                        }
+                    }
+                };
+                std::vector<uint32_t> w1, w2; std::vector<uint8_t> s1, s2; std::vector<double> f1, f2;
+                make_mxfp4(H, L, w1, s1, f1);
+                make_mxfp4(L, H, w2, s2, f2);
+                std::vector<__fp16> lat((size_t)M * L);
+                for (auto& v : lat) v = (__fp16)(0.4f * udist(rng));
+                std::vector<uint16_t> nw(L);
+                for (auto& v : nw) v = f32_to_bf16(0.8f + 0.3f * udist(rng));
+                // Deliberate heavy expert overlap across M=3!
+                std::vector<uint32_t> eidx = {
+                    0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+                    0, 1, 2, 3, 10, 11, 12, 13, 14, 15,
+                    0, 2, 4, 10, 12, 16, 17, 18, 19, 20
+                };
+                std::vector<float> esc((size_t)M * 10);
+                for (auto& v : esc) v = 0.2f + 0.1f * std::fabs(udist(rng));
+
+                auto cl_sq_relu = [](double x, double lim) {
+                    x = lim * std::tanh(x / lim);
+                    if (x < 0.0) x = 0.0;
+                    return x * x;
+                };
+                std::vector<double> out_ref((size_t)M * L, 0.0);
+                for (int m = 0; m < M; ++m) {
+                    std::vector<double> sumv(L, 0.0);
+                    for (int ks = 0; ks < 10; ++ks) {
+                        uint32_t eid = eidx[(size_t)m * 10 + ks];
+                        std::vector<double> mid(H);
+                        for (int r = 0; r < H; ++r) {
+                            double acc = 0.0;
+                            for (int k = 0; k < L; ++k)
+                                acc += f1[((size_t)eid * H + r) * L + k] * (double)(float)lat[(size_t)m * L + k];
+                            mid[r] = (double)(float)(__fp16)cl_sq_relu(acc, 16.0);
+                        }
+                        for (int r = 0; r < L; ++r) {
+                            double acc = 0.0;
+                            for (int k = 0; k < H; ++k) acc += f2[((size_t)eid * L + r) * H + k] * mid[k];
+                            sumv[r] += acc * (double)esc[(size_t)m * 10 + ks];
+                        }
+                    }
+                    double ss = 0.0;
+                    for (int r = 0; r < L; ++r) ss += sumv[r] * sumv[r];
+                    double ir = 1.0 / std::sqrt(ss / L + 1e-5);
+                    for (int r = 0; r < L; ++r) out_ref[(size_t)m * L + r] = sumv[r] * ir * bf16_to_f32(nw[r]);
+                }
+
+                id<MTLBuffer> blat = to_buf(lat.data(), lat.size() * 2);
+                id<MTLBuffer> bw1  = to_buf(w1.data(), w1.size() * 4);
+                id<MTLBuffer> bs1  = to_buf(s1.data(), s1.size());
+                id<MTLBuffer> bw2  = to_buf(w2.data(), w2.size() * 4);
+                id<MTLBuffer> bs2  = to_buf(s2.data(), s2.size());
+                id<MTLBuffer> bidx = to_buf(eidx.data(), eidx.size() * 4);
+                id<MTLBuffer> bsc  = to_buf(esc.data(), esc.size() * 4);
+                id<MTLBuffer> bnw  = to_buf(nw.data(), nw.size() * 2);
+                id<MTLBuffer> btil = to_buf(nullptr, 80 * 72);
+                id<MTLBuffer> bi1  = to_buf(nullptr, 12);
+                id<MTLBuffer> bi2  = to_buf(nullptr, 12);
+                id<MTLBuffer> bmid = to_buf(nullptr, (size_t)M * 10 * H * 2);
+                id<MTLBuffer> bprt = to_buf(nullptr, (size_t)M * 10 * L * 4);
+                id<MTLBuffer> bout = to_buf(nullptr, (size_t)M * L * 2);
+
+                uint32_t Mu = M, Hu = H, Lu = L; float cl = 16.0f, eps = 1e-5f;
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:nc_pso("nc_moe_group_unique")];
+                [enc setBuffer:bidx offset:0 atIndex:0]; [enc setBuffer:btil offset:0 atIndex:1];
+                [enc setBuffer:bi1 offset:0 atIndex:2];  [enc setBuffer:bi2 offset:0 atIndex:3];
+                [enc setBytes:&Mu length:4 atIndex:4];   [enc setBytes:&Hu length:4 atIndex:5];
+                [enc setBytes:&Lu length:4 atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+
+                [enc setComputePipelineState:nc_pso("nc_moe_mxfp4_w1_grouped")];
+                [enc setBuffer:blat offset:0 atIndex:0]; [enc setBuffer:bw1 offset:0 atIndex:1];
+                [enc setBuffer:bs1 offset:0 atIndex:2];  [enc setBuffer:btil offset:0 atIndex:3];
+                [enc setBuffer:bmid offset:0 atIndex:4]; [enc setBytes:&Hu length:4 atIndex:5];
+                [enc setBytes:&Lu length:4 atIndex:6];   [enc setBytes:&cl length:4 atIndex:7];
+                [enc dispatchThreadgroupsWithIndirectBuffer:bi1 indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+                [enc setComputePipelineState:nc_pso("nc_moe_mxfp4_w2_grouped")];
+                [enc setBuffer:bmid offset:0 atIndex:0]; [enc setBuffer:bw2 offset:0 atIndex:1];
+                [enc setBuffer:bs2 offset:0 atIndex:2];  [enc setBuffer:btil offset:0 atIndex:3];
+                [enc setBuffer:bprt offset:0 atIndex:4]; [enc setBytes:&Lu length:4 atIndex:5];
+                [enc setBytes:&Hu length:4 atIndex:6];
+                [enc dispatchThreadgroupsWithIndirectBuffer:bi2 indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+                [enc setComputePipelineState:nc_pso("nc_moe_w2_reduce_norm")];
+                [enc setBuffer:bprt offset:0 atIndex:0]; [enc setBuffer:bsc offset:0 atIndex:1];
+                [enc setBuffer:bnw offset:0 atIndex:2];  [enc setBuffer:bout offset:0 atIndex:3];
+                [enc setBytes:&Lu length:4 atIndex:4];   [enc setBytes:&eps length:4 atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+
+                std::vector<float> got((size_t)M * L);
+                const __fp16* oh = (const __fp16*)[bout contents];
+                for (size_t i = 0; i < got.size(); ++i) got[i] = (float)oh[i];
+                check("NemoChonk Grouped MXFP4 MoE+Norm (M=3)", got.data(), out_ref, 5e-3);
+            }
+
+            // 16d. GPU Exact 32-bit Radix Top-2048 DSA (M=3, kv_len=8192, including heavy ties!)
+            {
+                const uint32_t M = 3, pos_base = 8189, kv_stride = pos_base + M, topk = 2048;
+                const uint32_t G = 32;
+                std::vector<__fp16> q_idx((size_t)M * 4 * 128);
+                std::vector<float>  w_idx((size_t)M * 4);
+                std::vector<__fp16> k_cache((size_t)kv_stride * 128);
+                for (auto& v : q_idx) v = (__fp16)(0.5f * udist(rng));
+                for (auto& v : w_idx) v = 0.5f + 0.5f * udist(rng);
+                for (uint32_t t = 0; t < kv_stride; ++t) {
+                    // Make ~40% of positions exact zero vectors to stress exact tie handling!
+                    bool z = (t % 5 == 0 || t % 5 == 1);
+                    for (uint32_t d = 0; d < 128; ++d) {
+                        k_cache[(size_t)t * 128 + d] = z ? (__fp16)0.0f : (__fp16)(0.5f * udist(rng));
+                    }
+                }
+
+                id<MTLBuffer> bq = to_buf(q_idx.data(), q_idx.size() * 2);
+                id<MTLBuffer> bw = to_buf(w_idx.data(), w_idx.size() * 4);
+                id<MTLBuffer> bk = to_buf(k_cache.data(), k_cache.size() * 2);
+                id<MTLBuffer> bkeys = to_buf(nullptr, (size_t)M * kv_stride * 4);
+                id<MTLBuffer> bh1   = to_buf(nullptr, (size_t)M * 2048 * 4);
+                id<MTLBuffer> bh2   = to_buf(nullptr, (size_t)M * 2048 * 4);
+                id<MTLBuffer> bh3   = to_buf(nullptr, (size_t)M * 1024 * 4);
+                id<MTLBuffer> bst   = to_buf(nullptr, (size_t)M * 64);
+                id<MTLBuffer> bout  = to_buf(nullptr, (size_t)M * topk * 4);
+
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                uint32_t pb = pos_base, ks = kv_stride, Mu = M, Gu = G, tk = topk;
+
+                [enc setComputePipelineState:nc_pso("nc_dsa_topk_clear")];
+                [enc setBuffer:bh1 offset:0 atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc setComputePipelineState:nc_pso("nc_dsa_indexer_scores_hist1")];
+                [enc setBuffer:bq offset:0 atIndex:0]; [enc setBuffer:bw offset:0 atIndex:1];
+                [enc setBuffer:bk offset:0 atIndex:2]; [enc setBuffer:bkeys offset:0 atIndex:3];
+                [enc setBuffer:bh1 offset:0 atIndex:4]; [enc setBytes:&pb length:4 atIndex:5];
+                [enc setBytes:&ks length:4 atIndex:6]; [enc setBytes:&Mu length:4 atIndex:7];
+                [enc setBytes:&Gu length:4 atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake(G, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc setComputePipelineState:nc_pso("nc_dsa_topk_scan1")];
+                [enc setBuffer:bh1 offset:0 atIndex:0]; [enc setBuffer:bh2 offset:0 atIndex:1];
+                [enc setBuffer:bst offset:0 atIndex:2]; [enc setBytes:&pb length:4 atIndex:3];
+                [enc setBytes:&tk length:4 atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc setComputePipelineState:nc_pso("nc_dsa_topk_hist2")];
+                [enc setBuffer:bkeys offset:0 atIndex:0]; [enc setBuffer:bst offset:0 atIndex:1];
+                [enc setBuffer:bh2 offset:0 atIndex:2];   [enc setBytes:&pb length:4 atIndex:3];
+                [enc setBytes:&ks length:4 atIndex:4];    [enc setBytes:&tk length:4 atIndex:5];
+                [enc setBytes:&Gu length:4 atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(G, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc setComputePipelineState:nc_pso("nc_dsa_topk_scan2")];
+                [enc setBuffer:bh2 offset:0 atIndex:0]; [enc setBuffer:bh3 offset:0 atIndex:1];
+                [enc setBuffer:bst offset:0 atIndex:2]; [enc setBytes:&pb length:4 atIndex:3];
+                [enc setBytes:&tk length:4 atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc setComputePipelineState:nc_pso("nc_dsa_topk_hist3")];
+                [enc setBuffer:bkeys offset:0 atIndex:0]; [enc setBuffer:bst offset:0 atIndex:1];
+                [enc setBuffer:bh3 offset:0 atIndex:2];   [enc setBytes:&pb length:4 atIndex:3];
+                [enc setBytes:&ks length:4 atIndex:4];    [enc setBytes:&tk length:4 atIndex:5];
+                [enc setBytes:&Gu length:4 atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(G, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc setComputePipelineState:nc_pso("nc_dsa_topk_scan3")];
+                [enc setBuffer:bh3 offset:0 atIndex:0]; [enc setBuffer:bst offset:0 atIndex:1];
+                [enc setBytes:&pb length:4 atIndex:2];  [enc setBytes:&tk length:4 atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc setComputePipelineState:nc_pso("nc_dsa_topk_collect")];
+                [enc setBuffer:bkeys offset:0 atIndex:0]; [enc setBuffer:bst offset:0 atIndex:1];
+                [enc setBuffer:bout offset:0 atIndex:2];  [enc setBytes:&pb length:4 atIndex:3];
+                [enc setBytes:&ks length:4 atIndex:4];    [enc setBytes:&tk length:4 atIndex:5];
+                [enc setBytes:&Gu length:4 atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(G, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+
+                // Verify bit-exact top-2048 against GPU keys sorted on CPU!
+                const uint32_t* all_keys = (const uint32_t*)[bkeys contents];
+                const uint32_t* got_idx  = (const uint32_t*)[bout contents];
+                bool topk_ok = true;
+                for (uint32_t m = 0; m < M; ++m) {
+                    uint32_t kv_len = pos_base + m + 1;
+                    std::vector<uint32_t> sorted_keys(all_keys + (size_t)m * kv_stride,
+                                                      all_keys + (size_t)m * kv_stride + kv_len);
+                    std::nth_element(sorted_keys.begin(), sorted_keys.begin() + topk - 1, sorted_keys.end(), std::greater<uint32_t>());
+                    uint32_t kth_key = sorted_keys[topk - 1];
+                    uint32_t ref_strict = 0;
+                    for (uint32_t t = 0; t < kv_len; ++t) if (all_keys[(size_t)m * kv_stride + t] > kth_key) ++ref_strict;
+
+                    std::vector<uint8_t> seen(kv_len, 0);
+                    uint32_t got_strict = 0, got_eq = 0;
+                    for (uint32_t j = 0; j < topk; ++j) {
+                        uint32_t idx = got_idx[(size_t)m * topk + j];
+                        if (idx >= kv_len || seen[idx]) { topk_ok = false; break; }
+                        seen[idx] = 1;
+                        uint32_t k = all_keys[(size_t)m * kv_stride + idx];
+                        if (k > kth_key) ++got_strict;
+                        else if (k == kth_key) ++got_eq;
+                        else { topk_ok = false; break; }
+                    }
+                    if (got_strict != ref_strict || got_strict + got_eq != topk) topk_ok = false;
+                }
+                printf("[%s] %-36s %s\n", topk_ok ? "PASS" : "FAIL", "NemoChonk GPU Radix Top-2048 (M=3)",
+                       topk_ok ? "bit-exact 2048/2048 unique & threshold match" : "MISMATCH");
+                if (!topk_ok) ++fails;
+            }
+
+            // 16e. Fused LM-Head Argmax (M=1 4-row/SG & M=3 AMX32)
+            {
+                const int V = 4096, K = 512, M = 3;
+                auto qm = make_q8(V, K, rng, 0.05f);
+                std::vector<__fp16> xh((size_t)M * K);
+                for (auto& v : xh) v = (__fp16)(0.8f * udist(rng));
+                std::vector<int> ref_tok(M, 0);
+                for (int m = 0; m < M; ++m) {
+                    double best_v = -1e30;
+                    for (int r = 0; r < V; ++r) {
+                        double acc = 0.0;
+                        for (int k = 0; k < K; ++k) acc += qm.F[(size_t)r * K + k] * (double)(float)xh[(size_t)m * K + k];
+                        if (acc > best_v) { best_v = acc; ref_tok[m] = r; }
+                    }
+                }
+                id<MTLBuffer> bx = to_buf(xh.data(), xh.size() * 2);
+                id<MTLBuffer> bw = to_buf(qm.W.data(), qm.W.size() * 4);
+                id<MTLBuffer> bs = to_buf(qm.S.data(), qm.S.size() * 2);
+                id<MTLBuffer> bb = to_buf(qm.B.data(), qm.B.size() * 2);
+                id<MTLBuffer> blog = to_buf(nullptr, (size_t)M * V * 4);
+                id<MTLBuffer> bv = to_buf(nullptr, (size_t)M * (V / 8) * 4);
+                id<MTLBuffer> bi = to_buf(nullptr, (size_t)M * (V / 8) * 4);
+                id<MTLBuffer> bo = to_buf(nullptr, (size_t)M * 4);
+                uint32_t Vu = V, Ku = K, Mu = M, sl = 0, nb1 = V / 8, nb3 = V / 32;
+
+                // Test M=1 fused argmax
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:nc_pso("nc_lm_head_argmax_m1_q8")];
+                [enc setBuffer:bx offset:0 atIndex:0]; [enc setBuffer:bw offset:0 atIndex:1];
+                [enc setBuffer:bs offset:0 atIndex:2]; [enc setBuffer:bb offset:0 atIndex:3];
+                [enc setBuffer:blog offset:0 atIndex:4]; [enc setBuffer:bv offset:0 atIndex:5];
+                [enc setBuffer:bi offset:0 atIndex:6]; [enc setBytes:&Vu length:4 atIndex:7];
+                [enc setBytes:&Ku length:4 atIndex:8]; [enc setBytes:&sl length:4 atIndex:9];
+                [enc dispatchThreadgroups:MTLSizeMake(nb1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [enc setComputePipelineState:nc_pso("nc_lm_head_argmax_stage2")];
+                [enc setBuffer:bv offset:0 atIndex:0]; [enc setBuffer:bi offset:0 atIndex:1];
+                [enc setBuffer:bo offset:0 atIndex:2]; [enc setBytes:&nb1 length:4 atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                int got1 = ((const int*)[bo contents])[0];
+                bool ok1 = (got1 == ref_tok[0]);
+                printf("[%s] %-36s %s\n", ok1 ? "PASS" : "FAIL", "NemoChonk Fused LM-Head M=1 argmax",
+                       ok1 ? "exact token match" : "MISMATCH");
+                if (!ok1) ++fails;
+
+                // Test M=3 fused AMX32 argmax
+                cb = [queue commandBuffer]; enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:nc_pso("nc_lm_head_smallm_q8")];
+                [enc setBuffer:bx offset:0 atIndex:0]; [enc setBuffer:bw offset:0 atIndex:1];
+                [enc setBuffer:bs offset:0 atIndex:2]; [enc setBuffer:bb offset:0 atIndex:3];
+                [enc setBuffer:blog offset:0 atIndex:4]; [enc setBuffer:bv offset:0 atIndex:5];
+                [enc setBuffer:bi offset:0 atIndex:6]; [enc setBytes:&Vu length:4 atIndex:7];
+                [enc setBytes:&Ku length:4 atIndex:8]; [enc setBytes:&Mu length:4 atIndex:9];
+                [enc setBytes:&sl length:4 atIndex:10];
+                [enc dispatchThreadgroups:MTLSizeMake(nb3, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc setComputePipelineState:nc_pso("nc_lm_head_argmax_stage2")];
+                [enc setBuffer:bv offset:0 atIndex:0]; [enc setBuffer:bi offset:0 atIndex:1];
+                [enc setBuffer:bo offset:0 atIndex:2]; [enc setBytes:&nb3 length:4 atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                const int* got3 = (const int*)[bo contents];
+                bool ok3 = (got3[0] == ref_tok[0] && got3[1] == ref_tok[1] && got3[2] == ref_tok[2]);
+                printf("[%s] %-36s %s\n", ok3 ? "PASS" : "FAIL", "NemoChonk Fused LM-Head AMX32 (M=3)",
+                       ok3 ? "3/3 exact argmax match" : "MISMATCH");
+                if (!ok3) ++fails;
+            }
+        }
     }
 
     printf("\n=== SUMMARY: %s (%d failures) ===\n", fails == 0 ? "ALL TESTS PASSED" : "FAILED", fails);
