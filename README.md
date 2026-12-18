@@ -6,7 +6,7 @@
 
 I wanted to see how fast a single Mac Studio M1 Ultra could really run big local MoE models if you stripped away every layer of abstraction and wrote custom Metal shaders straight for the hardware.
 
-Point `baremetal` at a **Qwen4-35B-A3B** (text + images) or **Qwen3.8-Flash-Next** (74 GB) model folder and it just runs — hitting up to **210.5 tok/s** on 8-bit Qwen4 and **68 tok/s** on 74 GB Flash-Next. It serves an OpenAI-compatible API out of the box (with tool calling, thinking, and vision) and ships with a native macOS menu bar app so you can watch live speed, switch models, or free up your GPU in one click whenever you need it back.
+Point `baremetal` at a **Qwen4-35B-A3B** (text + images), **Qwen3.8-Flash-Next** (74 GB), or **NemoChonk-Nano-95B-A7B / Mistral 5 Nano** (55 GB native MXFP4) model folder and it just runs — hitting up to **210.5 tok/s** on 8-bit Qwen4, **74.4 tok/s** on 95B NemoChonk-Nano, and **68 tok/s** on 74 GB Flash-Next. It serves an OpenAI-compatible API out of the box (with tool calling, thinking, and vision) and ships with a native macOS menu bar app so you can watch live speed, switch models, or free up your GPU in one click whenever you need it back.
 
 ---
 
@@ -32,12 +32,13 @@ Build & launch in one command (`make app && open BaremetalMenu.app`): live `tok/
 
 ### Highlights
 
-- **One binary. Two flagship MoE families.** Drop in `Qwen4-35B-A3B` (`8bit`, `oQ8e-mtp`, `oQ6e-mtp`, `oQ4e-mtp` with DFlash 2) or `Qwen3.8-Flash-Next` (`4bit`, `mixed-4-8bit` with MTP K=3 and zero-RAM SSD Engram) — `baremetal` inspects `config.json` and switches Metal pipelines, speculative drafters, and chat templates automatically with zero hot-path virtual overhead.
-- **Zero-shared-memory register AMX (`+6.6%` to `+14.2%` faster).** Inspired by [timlikesai/splash-m1](https://github.com/timlikesai/splash-m1), v2 replaces `threadgroup` staging buffers and K-loop barriers in Q8 verify GEMMs and the LM head with direct `thread_elements()` register-matrix MMA, 2-op IEEE-754 `0x6400` half unpacking, and deferred FP32 group scaling. All 17/17 kernel tests pass with **1.6× lower numerical error** (`5.41e-4 → 3.35e-4`), which also lifts DFlash 2 acceptance length.
+- **One binary. Three flagship MoE families.** Drop in `Qwen4-35B-A3B` (`8bit`, `oQ8e-mtp`, `oQ6e-mtp`, `oQ4e-mtp` with DFlash 2), `Qwen3.8-Flash-Next` (`4bit`, `mixed-4-8bit` with MTP K=3 and zero-RAM SSD Engram), or **Mistral 5 Nano / `NemoChonk-Nano-95B-A7B`** (55 GB native **OCP MXFP4** + Q8 affine + depth-3 MTP + Tekken v15) — `baremetal` inspects `config.json` and switches Metal pipelines, tokenizers, speculative drafters, and chat templates automatically with zero hot-path virtual overhead.
+- **Native OCP MXFP4 + 3-Householder GDP + DSA Sparse MQA (NemoChonk-Nano 95B).** Runs Mistral 5 Nano's 512-expert Latent MoE bit-exact in native MXFP4 (`E2M1` + `UE8M0`, `gs=32`, FP32 accumulation for clamped squared-ReLU), 3-stream `WideResidual`, fused 3-Householder Gated DeltaProduct linear attention with zero-copy MTP snapshots, NoPE 16:1 MQA + `topk=2048` Lightning Indexer, and streaming **Tekken v15** tokenization + `[THINK]` / `[TOOL_CALLS]` support.
+- **Zero-shared-memory register AMX (`+6.6%` to `+14.2%` faster).** Inspired by [timlikesai/splash-m1](https://github.com/timlikesai/splash-m1), v2 replaces `threadgroup` staging buffers and K-loop barriers in Q8 verify GEMMs and the LM head with direct `thread_elements()` register-matrix MMA, 2-op IEEE-754 `0x6400` half unpacking, and deferred FP32 group scaling. All **25/25** kernel tests pass with **1.6× lower numerical error** (`5.41e-4 → 3.35e-4`), which also lifts DFlash 2 acceptance length.
 - **Native Apple Metal Vision (`27L ViT` + `3D M-RoPE`).** Decodes PNG/JPEG/WebP/HEIC via macOS `ImageIO`/`CoreGraphics`, runs the full 27-layer BF16 Qwen4-VL ViT + 2×2 spatial merger on Metal AMX (`~136 ms` warm), and injects embeddings with interleaved 3D M-RoPE (`mrope_section = [11, 11, 10]`). Weights lazy-load on the first image (`~213 ms`) so text-only startup and RAM stay untouched.
 - **Fused Gated DeltaNet verify (`90 → 30` GPU dispatches).** `deltanet_verify_fused` merges `conv1d_verify`, `prep_ab_verify`, and the 128-TG recurrent scan into a single dispatch per DeltaNet layer across all 30 linear-attention layers, keeping all 48 M1 Ultra GPU cores saturated while cutting device-RAM roundtrips.
 - **Hot weights without permanent `mlock()`.** `MTLResidencySet` keep-alive (`--keep-alive 120`) pins mapped weight shards into GPU residency via a 500 ms GCD heartbeat while serving — including 74.4 GB Flash-Next — and cleanly releases wired unified RAM back to macOS when idle.
-- **128K agent sessions without WindowServer kills.** Bounded prefill command buffers (`--prefill-bound-ms 2000`) adapt prefill chunk sizes dynamically so long 64K–128K prompts never trip macOS `ImpactingInteractivity` GPU aborts, backed by schema-aware `<tool_call>` parsing and exact Qwen pre-tokenization (26/26 parser & tokenizer parity tests passing).
+- **128K agent sessions without WindowServer kills.** Bounded prefill command buffers (`--prefill-bound-ms 2000`) adapt prefill chunk sizes dynamically so long 64K–128K prompts never trip macOS `ImpactingInteractivity` GPU aborts, backed by schema-aware `<tool_call>` / `[TOOL_CALLS]` parsing and exact Qwen + Tekken v15 pre-tokenization (30/30 parser & tokenizer parity tests passing).
 
 ---
 
@@ -65,6 +66,9 @@ Build & launch in one command (`make app && open BaremetalMenu.app`): live `tok/
 | **Qwen4-35B-A3B** `oQ4e-mtp` (21.0 GB, Q4 MoE) | Raw Oracle #1 (64 tok, `AL=3.71`) | 112.5 tok/s | **119.0 tok/s** | 119.1 tok/s | **+5.8%** |
 | **Qwen4-35B-A3B** `oQ4e-mtp` (21.0 GB, Q4 MoE) | Live HTTP `/v1/chat/completions` | — | **153.3 tok/s** | `AL=5.59` | live SSE |
 | **Qwen3.8-Flash-Next** `mixed-4-8bit` (74.4 GB) | Chat MTP K=3 (179 tok, 83.7% acc, `AL=3.51`) | 67.25 tok/s | **67.51 tok/s** | **68.04 tok/s** | **+1.2% peak** |
+| **NemoChonk-Nano-95B-A7B** `MXFP4+Q8` (55.1 GB) | Raw Oracle #1 / Code `quicksort` (MTP K=3) | — | **69.56 / 66.38 tok/s** | `AL=2.86` | native MXFP4 |
+| **NemoChonk-Nano-95B-A7B** `MXFP4+Q8` (55.1 GB) | Chat 256-Tok (warm, MTP K=2, `AL=2.43`) | — | **66.00 tok/s** | **66.00 tok/s** | 2.6 s load |
+| **NemoChonk-Nano-95B-A7B** `MXFP4+Q8` (55.1 GB) | Long Prefill Decode (1,210 tok, MTP K=3, `AL=3.15`) | — | **74.44 tok/s** | **74.44 tok/s** | live HTTP 63.4 |
 
 ---
 
@@ -72,8 +76,9 @@ Build & launch in one command (`make app && open BaremetalMenu.app`): live `tok/
 
 | If you want | Run |
 |---|---|
-| **Build engine + 43 Metal & parser tests** | `make clean all test` |
+| **Build engine + 55 Metal & parser tests** | `make clean all test` |
 | **Build & launch the macOS Menu Bar app** | `make app && open BaremetalMenu.app` |
+| **Serve NemoChonk-Nano-95B-A7B (55 GB, native MXFP4, MTP)** | `./baremetal --serve --port 8081 --ctx 131072 --mtp 2 --keep-alive 120 --model ~/.mlx-serve/models/TokenAI-zer/NemoChonk-Nano-95B-A7B-Preview-4bit-MLX` |
 | **Serve Qwen4-35B-A3B (8-bit, 128K, DFlash 2)** | `./baremetal --serve --port 8081 --ctx 131072 --no-lock --ple-io ram --keep-alive 120 --model ~/.mlx-serve/models/zviratko/Qwen4-35B-A3B-Uncensored-oQ8e-mtp` |
 | **Serve Qwen4-35B-A3B (`oQ4e`, fastest Q4 MoE)** | `./baremetal --serve --port 8081 --ctx 131072 --no-lock --ple-io ram --keep-alive 120 --model ~/.mlx-serve/models/mlx-community/Qwen4-35B-A3B-oQ4e-mtp` |
 | **Serve Qwen3.8-Flash-Next (74 GB, MTP K=3)** | `./baremetal --serve --port 8081 --ctx 131072 --mtp 3 --keep-alive 120 --model ~/.mlx-serve/models/yomie4343/Qwen3.8-Flash-Next-Uncensored-MLX-Serve-mixed-4-8bit` |
@@ -113,14 +118,15 @@ baremetal/
     │   ├── engine.hpp           # Abstract ModelEngine + config.json auto-detection
     │   ├── residency.hpp        # MTLResidencySet 500ms keep-alive heartbeat
     │   ├── json.hpp             # Zero-dependency strict RFC-8259 JSON parser
-    │   ├── tokenizer.hpp        # Exact Qwen regex HF BPE + tiktoken tokenizer
-    │   └── http_server.hpp      # OpenAI / Pi HTTP & SSE server + multimodal & tool parser
+    │   ├── tokenizer.hpp        # Exact Qwen regex HF BPE, tiktoken, & Mistral Tekken v15 tokenizer
+    │   └── http_server.hpp      # OpenAI / Pi HTTP & SSE server + multimodal, thinking & tool parser
     ├── models/
     │   ├── qwen4/               # Qwen4-35B-A3B backend (DFlash 2, 27L Metal ViT, Q4/Q6/Q8)
-    │   └── flash_next/          # Qwen3.8-Flash-Next backend (MTP, Engram, 4/8-bit Metal)
+    │   ├── flash_next/          # Qwen3.8-Flash-Next backend (MTP, Engram, 4/8-bit Metal)
+    │   └── nemochonk/           # Mistral 5 Nano 95B backend (native MXFP4, 3-HH GDP, DSA, MTP)
     └── tests/
-        ├── test_kernels.mm      # 17 Metal 3.0 numerical parity tests
-        └── test_tool_parser.mm  # 26 tool-call, strict JSON & Qwen tokenizer parity tests
+        ├── test_kernels.mm      # 25 Metal 3.0 numerical parity tests (Qwen4 + NemoChonk MXFP4/GDP)
+        └── test_tool_parser.mm  # 30 tool-call, strict JSON, Qwen & Tekken v15 tokenizer parity tests
 ```
 
 ### Credits

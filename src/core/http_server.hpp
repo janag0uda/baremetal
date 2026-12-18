@@ -552,10 +552,82 @@ class HttpServer {
         }
         if (has_en && !en_val) return "off";
         if (eff == "off" || eff == "none") return "off";
+        if (eff == "max") return "max";
         if (eff == "xhigh") return "xhigh";
         if (eff == "low" || eff == "minimal") return "low";
         if (eff == "high" || eff == "medium") return "high";
         return "high";
+    }
+
+    // Faithful Mistral v15 / NemoChonk chat_template renderer (matching mistral-common 2.0 / tokenizer_config.json)
+    static std::string build_nemochonk_chat_prompt(const JsonValue& req, const std::string& effort,
+                                                   size_t& out_sys_end_len, size_t& out_turn_end_len) {
+        out_sys_end_len = 0;
+        out_turn_end_len = 0;
+
+        bool has_tools = req.contains("tools") && req["tools"].is_arr() && !req["tools"].arr.empty();
+        std::vector<JsonValue> msgs;
+        if (req.contains("messages") && req["messages"].is_arr()) {
+            msgs = req["messages"].arr;
+        } else if (req.contains("prompt") && req["prompt"].is_str()) {
+            JsonValue um; um.type = JsonValue::Object;
+            JsonValue r; r.type = JsonValue::String; r.s = "user";
+            JsonValue c; c.type = JsonValue::String; c.s = req["prompt"].as_str();
+            um.obj["role"] = r; um.obj["content"] = c;
+            msgs.push_back(um);
+        }
+
+        std::string sys_text;
+        for (const auto& m : msgs) {
+            std::string role = (m.contains("role") && m["role"].is_str()) ? m["role"].as_str() : "";
+            if (role == "system" || role == "developer") {
+                if (!sys_text.empty()) sys_text += "\n";
+                sys_text += extract_content(m);
+            }
+        }
+
+        std::string prompt = "<s>";
+        if (!sys_text.empty()) {
+            prompt += "[SYSTEM_PROMPT]" + sys_text + "[/SYSTEM_PROMPT]";
+        }
+        if (has_tools) {
+            prompt += "[AVAILABLE_TOOLS]" + json_dump(req["tools"]) + "[/AVAILABLE_TOOLS]";
+        }
+        std::string m_effort = (effort == "max" || effort == "xhigh") ? "max"
+                             : ((effort == "low" || effort == "off") ? "low" : "high");
+        prompt += "[MODEL_SETTINGS]{\"reasoning_effort\": \"" + m_effort + "\"}[/MODEL_SETTINGS]";
+        out_sys_end_len = prompt.size();
+
+        for (const auto& m : msgs) {
+            std::string role = (m.contains("role") && m["role"].is_str()) ? m["role"].as_str() : "user";
+            if (role == "system" || role == "developer") continue;
+            if (role == "user") {
+                prompt += "[INST]" + extract_content(m) + "[/INST]";
+            } else if (role == "assistant") {
+                std::string content = extract_content(m);
+                if (!content.empty()) prompt += content;
+                if (m.contains("tool_calls") && m["tool_calls"].is_arr()) {
+                    for (const auto& raw_tc : m["tool_calls"].arr) {
+                        const JsonValue& fn = (raw_tc.contains("function") && raw_tc["function"].is_obj())
+                                              ? raw_tc["function"] : raw_tc;
+                        std::string fname = (fn.contains("name") && fn["name"].is_str()) ? fn["name"].as_str() : "";
+                        std::string fargs = "{}";
+                        if (fn.contains("arguments")) {
+                            fargs = fn["arguments"].is_str() ? fn["arguments"].as_str() : json_dump(fn["arguments"]);
+                        }
+                        prompt += "[TOOL_CALLS]" + fname + "[ARGS]" + fargs;
+                    }
+                }
+                prompt += "</s>";
+            } else if (role == "tool") {
+                prompt += "[TOOL_RESULTS]" + extract_content(m) + "[/TOOL_RESULTS]";
+            }
+        }
+        out_turn_end_len = prompt.size();
+        if (effort == "off") {
+            prompt += "[THINK][/THINK]";
+        }
+        return prompt;
     }
 
     // Faithful Qwen4-35B-A3B chat_template.jinja renderer
@@ -798,6 +870,8 @@ class HttpServer {
         if (s.temperature < 0.0f) s.temperature = 0.0f;
         s.top_p = get_float("top_p", 1.0f);
         if (s.top_p <= 0.0f || s.top_p > 1.0f) s.top_p = 1.0f;
+        s.min_p = get_float("min_p", 0.0f);
+        if (s.min_p < 0.0f || s.min_p >= 1.0f) s.min_p = 0.0f;
         s.top_k = get_int("top_k", 0);
         if (s.top_k < 0) s.top_k = 0;
         if (req.contains("seed") && (req["seed"].type == JsonValue::Int || req["seed"].type == JsonValue::Double)) {
@@ -860,9 +934,14 @@ class HttpServer {
 
         size_t sys_end_len = 0, turn_end_len = 0;
         std::vector<ImageData> images;
-        std::string full_prompt = (arch_ == ModelArch::Qwen4Moe)
-            ? build_qwen4_chat_prompt(req, effort, sys_end_len, turn_end_len, images)
-            : build_flash_next_chat_prompt(req, enable_thinking, effort, sys_end_len, turn_end_len);
+        std::string full_prompt;
+        if (arch_ == ModelArch::Qwen4Moe) {
+            full_prompt = build_qwen4_chat_prompt(req, effort, sys_end_len, turn_end_len, images);
+        } else if (arch_ == ModelArch::NemoChonk) {
+            full_prompt = build_nemochonk_chat_prompt(req, effort, sys_end_len, turn_end_len);
+        } else {
+            full_prompt = build_flash_next_chat_prompt(req, enable_thinking, effort, sys_end_len, turn_end_len);
+        }
 
         auto ids = tok.encode(full_prompt);
         if (ids.empty()) {
@@ -919,7 +998,8 @@ class HttpServer {
         size_t effective_prompt_tokens = (pf.expanded_prompt_tokens > 0) ? (size_t)pf.expanded_prompt_tokens : ids.size();
 
         enum ParseState { IN_THINK, AFTER_THINK_WS, IN_CONTENT, IN_TOOL_CALL };
-        ParseState pstate = enable_thinking ? IN_THINK : IN_CONTENT;
+        bool is_mistral = (arch_ == ModelArch::NemoChonk);
+        ParseState pstate = (!is_mistral && enable_thinking) ? IN_THINK : IN_CONTENT;
         std::string utf8_pending;
         std::string parse_buf;
         std::string tool_buf;
@@ -956,11 +1036,22 @@ class HttpServer {
             return send_str(fd, ev);
         };
 
+        auto parse_mistral_tc = [&](const std::string& raw, int call_idx, ParsedToolCall& out) -> bool {
+            size_t args_pos = raw.find("[ARGS]");
+            if (args_pos == std::string::npos) return false;
+            out.id = "call_bm_" + std::to_string(call_idx);
+            out.name = trim_ws(raw.substr(0, args_pos));
+            std::string a = trim_ws(raw.substr(args_pos + 6));
+            out.arguments_json = a.empty() ? "{}" : a;
+            return !out.name.empty();
+        };
+
         auto feed_text = [&](const std::string& piece, bool flush_all) -> bool {
             parse_buf += piece;
-            static const std::string END_THINK = "</think>";
-            static const std::string START_TC  = "<tool_call>";
-            static const std::string END_TC    = "</tool_call>";
+            const std::string START_THINK = is_mistral ? "[THINK]"      : "<think>";
+            const std::string END_THINK   = is_mistral ? "[/THINK]"     : "</think>";
+            const std::string START_TC    = is_mistral ? "[TOOL_CALLS]" : "<tool_call>";
+            const std::string END_TC      = is_mistral ? "[TOOL_CALLS]" : "</tool_call>";
 
             while (!parse_buf.empty()) {
                 if (pstate == IN_THINK) {
@@ -989,7 +1080,35 @@ class HttpServer {
                     if (!parse_buf.empty()) pstate = IN_CONTENT;
                     else break;
                 } else if (pstate == IN_CONTENT) {
-                    if (has_tools) {
+                    if (is_mistral) {
+                        size_t tp = parse_buf.find(START_THINK);
+                        size_t cp = has_tools ? parse_buf.find(START_TC) : std::string::npos;
+                        if (tp != std::string::npos && (cp == std::string::npos || tp < cp)) {
+                            if (!send_delta_field("content", parse_buf.substr(0, tp))) return false;
+                            parse_buf.erase(0, tp + START_THINK.size());
+                            pstate = IN_THINK;
+                            continue;
+                        }
+                        if (cp != std::string::npos) {
+                            if (!send_delta_field("content", parse_buf.substr(0, cp))) return false;
+                            parse_buf.erase(0, cp + START_TC.size());
+                            tool_buf.clear();
+                            pstate = IN_TOOL_CALL;
+                            continue;
+                        }
+                        if (flush_all) {
+                            if (!send_delta_field("content", parse_buf)) return false;
+                            parse_buf.clear();
+                            break;
+                        }
+                        size_t hold = partial_tag_suffix(parse_buf, START_THINK);
+                        if (has_tools) hold = std::max(hold, partial_tag_suffix(parse_buf, START_TC));
+                        if (parse_buf.size() > hold) {
+                            if (!send_delta_field("content", parse_buf.substr(0, parse_buf.size() - hold))) return false;
+                            parse_buf.erase(0, parse_buf.size() - hold);
+                        }
+                        break;
+                    } else if (has_tools) {
                         size_t pos = parse_buf.find(START_TC);
                         if (pos != std::string::npos) {
                             if (!send_delta_field("content", parse_buf.substr(0, pos))) return false;
@@ -1023,16 +1142,20 @@ class HttpServer {
                         std::string rest = tool_buf.substr(end_pos + END_TC.size());
                         tool_buf.clear();
                         ParsedToolCall tc;
-                        if (parse_qwen_tool_call(block, (int)parsed_tools.size(), tc, &tool_schemas)) {
+                        bool ok_tc = is_mistral ? parse_mistral_tc(block, (int)parsed_tools.size(), tc)
+                                                : parse_qwen_tool_call(block, (int)parsed_tools.size(), tc, &tool_schemas);
+                        if (ok_tc) {
                             if (!emit_tool_call(tc, (int)parsed_tools.size())) return false;
                         }
                         parse_buf = rest;
-                        pstate = AFTER_THINK_WS;
+                        pstate = is_mistral ? IN_TOOL_CALL : AFTER_THINK_WS;
                         continue;
                     }
                     if (flush_all && !tool_buf.empty()) {
                         ParsedToolCall tc;
-                        if (parse_qwen_tool_call(tool_buf, (int)parsed_tools.size(), tc, &tool_schemas)) {
+                        bool ok_tc = is_mistral ? parse_mistral_tc(tool_buf, (int)parsed_tools.size(), tc)
+                                                : parse_qwen_tool_call(tool_buf, (int)parsed_tools.size(), tc, &tool_schemas);
+                        if (ok_tc) {
                             if (!emit_tool_call(tc, (int)parsed_tools.size())) return false;
                         }
                         tool_buf.clear();

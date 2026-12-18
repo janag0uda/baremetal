@@ -288,6 +288,33 @@ static void test_tokenizer_paths_and_parity() {
         check(has_merged_users && has_merged_admin && has_merged_md,
               ("Native merged path tokens (/Users, /admin, .md) emitted on " + label).c_str());
     }
+
+    // Also test Tekken v15 tokenizer (NemoChonk) if available locally
+    const std::vector<std::string> tekken_dirs = {
+        home + "/.mlx-serve/models/TokenAI-zer/NemoChonk-Nano-95B-A7B-Preview-4bit-MLX",
+        home + "/.mlx-serve/models/dsif2012/NemoChonk-Nano-95B-A7B-Preview-MLX-MXFP4-BF16-MTP",
+    };
+    for (const auto& tdir : tekken_dirs) {
+        if (access((tdir + "/tekken.json").c_str(), R_OK) != 0) continue;
+        QwenTokenizer tok;
+        bool loaded = tok.load(tdir);
+        check(loaded && tok.is_tekken() && tok.bos_id == 1 && tok.eos_id == 2,
+              "Tekken v15 tokenizer loads with BOS=1, EOS=2");
+        if (!loaded) break;
+
+        std::string v15_prompt = "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]What is 17 * 23?[/INST]";
+        auto vids = tok.encode(v15_prompt);
+        check(vids.size() > 6 && vids[0] == 1 && vids[1] == 36 && vids.back() == 4,
+              "Tekken v15 encodes control tokens (<s>=1, [MODEL_SETTINGS]=36, [/INST]=4)");
+        check(tok.decode(vids) == v15_prompt, "Tekken v15 exact prompt roundtrip");
+
+        bool rt_ok = true;
+        for (const auto& s : samples) {
+            if (tok.decode(tok.encode(s)) != s) rt_ok = false;
+        }
+        check(rt_ok, "Tekken v15 exact roundtrip on code/paths/punctuation");
+        break;
+    }
 }
 
 int main() {

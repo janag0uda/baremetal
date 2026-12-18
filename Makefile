@@ -12,7 +12,9 @@ SRCS := src/main.mm \
         src/models/qwen4/vision.mm \
         src/models/qwen4/engine.mm \
         src/models/flash_next/weights.mm \
-        src/models/flash_next/engine.mm
+        src/models/flash_next/engine.mm \
+        src/models/nemochonk/weights.mm \
+        src/models/nemochonk/engine.mm
 
 HDRS := src/core/types.hpp \
         src/core/json.hpp \
@@ -27,14 +29,16 @@ HDRS := src/core/types.hpp \
         src/models/qwen4/engine.hpp \
         src/models/flash_next/weights.hpp \
         src/models/flash_next/engram.hpp \
-        src/models/flash_next/engine.hpp
+        src/models/flash_next/engine.hpp \
+        src/models/nemochonk/weights.hpp \
+        src/models/nemochonk/engine.hpp
 
 all: $(TARGET)
 
 $(TARGET): $(SRCS) $(HDRS)
 	$(OBJCXX) $(CXXFLAGS) $(SRCS) -o $(TARGET) $(LDFLAGS)
 
-$(TEST_BIN): src/tests/test_kernels.mm src/models/qwen4/kernels.metal src/models/qwen4/kernels_batch.metal src/models/qwen4/kernels_verify.metal src/models/qwen4/dflash2.metal
+$(TEST_BIN): src/tests/test_kernels.mm src/models/qwen4/kernels.metal src/models/qwen4/kernels_batch.metal src/models/qwen4/kernels_verify.metal src/models/qwen4/dflash2.metal src/models/nemochonk/kernels.metal
 	$(OBJCXX) $(CXXFLAGS) src/tests/test_kernels.mm -o $(TEST_BIN) $(LDFLAGS)
 
 $(TOOL_TEST_BIN): src/tests/test_tool_parser.mm src/core/json.hpp src/core/tokenizer.hpp src/core/http_server.hpp

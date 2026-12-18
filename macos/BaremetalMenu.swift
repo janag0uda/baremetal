@@ -39,7 +39,7 @@ struct HealthResponse: Codable, Equatable {
 struct DiscoveredModel: Identifiable, Hashable {
     let id: String // full path
     let name: String
-    let arch: String // "qwen4_moe" or "qwen4_exp"
+    let arch: String // "qwen4_moe", "qwen4_exp", or "nemochonk"
     let archLabel: String
     let sizeGB: Double
 }
@@ -243,6 +243,9 @@ final class BaremetalViewModel: ObservableObject {
                     } else if mt == "qwen4_exp" || tmt == "qwen4_exp_text" {
                         arch = "qwen4_exp"
                         label = "Qwen3.8-Flash-Next"
+                    } else if mt == "nemochonk" || mt == "mistral_large5" || tmt == "nemochonk" {
+                        arch = "nemochonk"
+                        label = "NemoChonk-Nano-95B-A7B"
                     } else {
                         continue
                     }
@@ -886,13 +889,30 @@ struct BaremetalPopoverView: View {
                         .help("Rescan ~/.mlx-serve/models")
                     }
 
+                    let selectedArch = vm.models.first(where: { $0.id == vm.selectedModelPath })?.arch ?? "qwen4_moe"
                     HStack(spacing: 10) {
-                        Toggle("PLE RAM", isOn: $vm.pleRam)
-                            .toggleStyle(.checkbox)
-                            .font(.system(size: 10.5))
-                        Toggle("INT8 KV", isOn: $vm.kvInt8)
-                            .toggleStyle(.checkbox)
-                            .font(.system(size: 10.5))
+                        if selectedArch == "qwen4_moe" {
+                            Toggle("PLE RAM", isOn: $vm.pleRam)
+                                .toggleStyle(.checkbox)
+                                .font(.system(size: 10.5))
+                            Toggle("INT8 KV", isOn: $vm.kvInt8)
+                                .toggleStyle(.checkbox)
+                                .font(.system(size: 10.5))
+                        } else {
+                            HStack(spacing: 4) {
+                                Text("MTP")
+                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                    .foregroundColor(BMTheme.textMuted)
+                                Picker("MTP", selection: $vm.mtpK) {
+                                    Text("Off").tag(0)
+                                    Text("K=1").tag(1)
+                                    Text("K=2").tag(2)
+                                    Text("K=3").tag(3)
+                                }
+                                .labelsHidden()
+                                .frame(width: 68)
+                            }
+                        }
                         Spacer()
                         Picker("CTX", selection: $vm.maxCtx) {
                             Text("32K").tag(32768)

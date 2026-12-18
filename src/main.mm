@@ -13,7 +13,7 @@ using Clock = std::chrono::steady_clock;
 static void print_usage(const char* prog) {
     fprintf(stderr,
         "baremetal — Unified Bare-Metal Apple Silicon (M1 Ultra) Metal 3.0 LLM Engine\n"
-        "Auto-detects and runs Qwen4-35B-A3B (qwen4_moe) & Qwen3.8-Flash-Next (qwen4_exp)\n"
+        "Auto-detects and runs Qwen4-35B-A3B (qwen4_moe), Qwen3.8-Flash-Next (qwen4_exp), & NemoChonk-Nano-95B-A7B (nemochonk)\n"
         "\nUsage: %s --model <dir> [options]\n"
         "Common options:\n"
         "  --model <dir>       Model directory (auto-detects architecture from config.json)\n"
@@ -134,6 +134,7 @@ int main(int argc, char** argv) {
     bool ctx_set = false;
     bool warm_set = false;
     bool keep_alive_set = false;
+    bool mtp_set = false;
     bool dflash_disabled = false;
     bool raw_mode = false;
     bool chat_mode = false;
@@ -168,7 +169,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(a, "--kv") && i + 1 < argc) lopts.kv_int8 = (!strcmp(argv[++i], "int8"));
         else if (!strcmp(a, "--dflash") && i + 1 < argc) { lopts.dflash_dir = argv[++i]; dflash_disabled = false; }
         else if (!strcmp(a, "--no-dflash")) { dflash_disabled = true; lopts.dflash_dir.clear(); }
-        else if (!strcmp(a, "--mtp") && i + 1 < argc) lopts.mtp_k = atoi(argv[++i]);
+        else if (!strcmp(a, "--mtp") && i + 1 < argc) { lopts.mtp_k = atoi(argv[++i]); mtp_set = true; }
         else if (!strcmp(a, "--no-engram")) lopts.disable_engram = true;
         else if (!strcmp(a, "--warm")) { lopts.warm_pages = true; warm_set = true; }
         else if (!strcmp(a, "--no-warm")) { lopts.warm_pages = false; warm_set = true; }
@@ -195,7 +196,10 @@ int main(int argc, char** argv) {
 
     if (!ctx_set) {
         if (serve) lopts.max_ctx = 131072;
-        else lopts.max_ctx = (arch == baremetal::ModelArch::Qwen38FlashNext) ? 16384 : 8192;
+        else lopts.max_ctx = (arch == baremetal::ModelArch::Qwen38FlashNext || arch == baremetal::ModelArch::NemoChonk) ? 16384 : 8192;
+    }
+    if (!mtp_set && arch == baremetal::ModelArch::NemoChonk) {
+        lopts.mtp_k = 2;
     }
     if (!warm_set) {
         lopts.warm_pages = (serve || arch == baremetal::ModelArch::Qwen4Moe);
@@ -263,7 +267,9 @@ int main(int argc, char** argv) {
 
         // 4. Steady-state 256-token Chat Benchmark (identical prompt across engines)
         printf("\n=== 3. Chat 256-Token Decode Benchmark ===\n");
-        std::string chat_p = "<|im_start|>user\nWrite a concise Python function to compute the longest increasing subsequence in O(n log n) time, with brief explanation.<|im_end|>\n<|im_start|>assistant\n<think>";
+        std::string chat_p = (arch == baremetal::ModelArch::NemoChonk)
+            ? "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Write a concise Python function to compute the longest increasing subsequence in O(n log n) time, with brief explanation.[/INST]"
+            : "<|im_start|>user\nWrite a concise Python function to compute the longest increasing subsequence in O(n log n) time, with brief explanation.<|im_end|>\n<|im_start|>assistant\n<think>";
         auto ids3 = eng->tokenizer().encode(chat_p);
         for (int r = 1; r <= 2; ++r) {
             auto s3 = run_once(*eng, info, ids3, 256, false);
@@ -315,11 +321,17 @@ int main(int argc, char** argv) {
             if (arch == baremetal::ModelArch::Qwen4Moe) {
                 full_prompt = "<|im_start|>user\n" + img_prefix + prompt + "<|im_end|>\n<|im_start|>assistant\n<think>";
                 if (no_think) full_prompt += "</think>";
+            } else if (arch == baremetal::ModelArch::NemoChonk) {
+                full_prompt = "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]" + prompt + "[/INST]";
+                if (no_think) full_prompt += "[THINK][/THINK]";
             } else if (chat_mode) {
                 full_prompt = "<|im_start|>user\n" + img_prefix + prompt + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
             }
         }
         auto ids = eng->tokenizer().encode(full_prompt);
+        if (raw_mode && arch == baremetal::ModelArch::NemoChonk && (ids.empty() || ids[0] != 1)) {
+            ids.insert(ids.begin(), 1); // prepend <s> BOS for raw Mistral completion
+        }
 
         for (int run = 0; run < bench_runs; ++run) {
             bool do_print = (!quiet && run == bench_runs - 1);

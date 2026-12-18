@@ -686,6 +686,329 @@ int main() {
         check("oQ4e lm_head_smallm_stage1_q6 (M=5)", (const float*)[blgm contents], lg_ref, 3e-3);
     }
 
+    // =========================================================================
+    // NemoChonk (Mistral 5 Nano) Metal 3.0 Kernel Parity Tests
+    // =========================================================================
+    {
+        std::string nc_src = read_txt("src/models/nemochonk/kernels.metal");
+        NSError* nc_err = nil;
+        id<MTLLibrary> nc_lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:nc_src.c_str()]
+                                                  options:opts error:&nc_err];
+        if (!nc_lib) {
+            fprintf(stderr, "NemoChonk Metal compile error:\n%s\n", [[nc_err localizedDescription] UTF8String]);
+            return 1;
+        }
+        auto nc_pso = [&](const char* name) {
+            id<MTLFunction> fn = [nc_lib newFunctionWithName:[NSString stringWithUTF8String:name]];
+            NSError* e = nil;
+            id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:fn error:&e];
+            if (!p) { fprintf(stderr, "NemoChonk PSO fail %s: %s\n", name, [[e localizedDescription] UTF8String]); exit(1); }
+            return p;
+        };
+
+        // Test 12: Native OCP MXFP4 (E2M1 + UE8M0) Switch-MLP w1 + clamped_squared_relu + w2_reduce
+        {
+            static const double E2M1[16] = {
+                 0.0,  0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0,
+                -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0
+            };
+            auto ue8m0_d = [](uint8_t e) -> double {
+                return std::ldexp(1.0, (int)e - 127);
+            };
+            auto cl_sq_relu = [](double x, double lim) -> double {
+                if (lim > 0.0) x = lim * std::tanh(x / lim);
+                x = std::max(x, 0.0);
+                return x * x;
+            };
+
+            const int E = 16, L = 768, H = 256, M = 2; // compact E & H for fast exact FP64 check
+            std::uniform_int_distribution<int> nib_d(0, 15);
+            std::uniform_int_distribution<int> exp_d(120, 125); // scales 2^-7 .. 2^-2
+
+            std::vector<uint32_t> w1((size_t)E * H * (L / 8));
+            std::vector<uint8_t>  s1((size_t)E * H * (L / 32));
+            std::vector<double>   f1((size_t)E * H * L);
+            for (int e = 0; e < E; ++e)
+                for (int r = 0; r < H; ++r)
+                    for (int g = 0; g < L / 32; ++g) {
+                        uint8_t se = (uint8_t)exp_d(rng);
+                        s1[((size_t)e * H + r) * (L / 32) + g] = se;
+                        double sc = ue8m0_d(se);
+                        for (int w = 0; w < 4; ++w) {
+                            uint32_t pack = 0;
+                            for (int k = 0; k < 8; ++k) {
+                                int n = nib_d(rng);
+                                pack |= ((uint32_t)n << (4 * k));
+                                f1[((size_t)e * H + r) * L + g * 32 + w * 8 + k] = E2M1[n] * sc;
+                            }
+                            w1[((size_t)e * H + r) * (L / 8) + g * 4 + w] = pack;
+                        }
+                    }
+
+            std::vector<uint32_t> w2((size_t)E * L * (H / 8));
+            std::vector<uint8_t>  s2((size_t)E * L * (H / 32));
+            std::vector<double>   f2((size_t)E * L * H);
+            for (int e = 0; e < E; ++e)
+                for (int r = 0; r < L; ++r)
+                    for (int g = 0; g < H / 32; ++g) {
+                        uint8_t se = (uint8_t)exp_d(rng);
+                        s2[((size_t)e * L + r) * (H / 32) + g] = se;
+                        double sc = ue8m0_d(se);
+                        for (int w = 0; w < 4; ++w) {
+                            uint32_t pack = 0;
+                            for (int k = 0; k < 8; ++k) {
+                                int n = nib_d(rng);
+                                pack |= ((uint32_t)n << (4 * k));
+                                f2[((size_t)e * L + r) * H + g * 32 + w * 8 + k] = E2M1[n] * sc;
+                            }
+                            w2[((size_t)e * L + r) * (H / 8) + g * 4 + w] = pack;
+                        }
+                    }
+
+            std::vector<__fp16> lat((size_t)M * L);
+            for (auto& v : lat) v = (__fp16)(0.3f * udist(rng));
+            std::vector<uint32_t> eidx((size_t)M * 10);
+            std::vector<float> esc((size_t)M * 10);
+            for (int m = 0; m < M; ++m)
+                for (int k = 0; k < 10; ++k) {
+                    eidx[(size_t)m * 10 + k] = (uint32_t)((m * 5 + k) % E);
+                    esc[(size_t)m * 10 + k]  = 0.316f;
+                }
+
+            std::vector<double> mid_ref((size_t)M * 10 * H, 0.0);
+            std::vector<double> out_ref((size_t)M * L, 0.0);
+            for (int m = 0; m < M; ++m) {
+                for (int ks = 0; ks < 10; ++ks) {
+                    uint32_t eid = eidx[(size_t)m * 10 + ks];
+                    for (int r = 0; r < H; ++r) {
+                        double acc = 0.0;
+                        for (int k = 0; k < L; ++k)
+                            acc += f1[((size_t)eid * H + r) * L + k] * (double)(float)lat[(size_t)m * L + k];
+                        mid_ref[((size_t)m * 10 + ks) * H + r] = cl_sq_relu(acc, 16.0);
+                    }
+                    for (int r = 0; r < L; ++r) {
+                        double acc = 0.0;
+                        for (int k = 0; k < H; ++k) {
+                            double mv = (double)(float)(__fp16)mid_ref[((size_t)m * 10 + ks) * H + k];
+                            acc += f2[((size_t)eid * L + r) * H + k] * mv;
+                        }
+                        out_ref[(size_t)m * L + r] += acc * (double)esc[(size_t)m * 10 + ks];
+                    }
+                }
+            }
+
+            id<MTLBuffer> blat = to_buf(lat.data(), lat.size() * 2);
+            id<MTLBuffer> bw1  = to_buf(w1.data(), w1.size() * 4);
+            id<MTLBuffer> bs1  = to_buf(s1.data(), s1.size());
+            id<MTLBuffer> bw2  = to_buf(w2.data(), w2.size() * 4);
+            id<MTLBuffer> bs2  = to_buf(s2.data(), s2.size());
+            id<MTLBuffer> bidx = to_buf(eidx.data(), eidx.size() * 4);
+            id<MTLBuffer> bsc  = to_buf(esc.data(), esc.size() * 4);
+            id<MTLBuffer> bmid = to_buf(nullptr, (size_t)M * 10 * H * 2);
+            id<MTLBuffer> bout = to_buf(nullptr, (size_t)M * L * 4);
+
+            uint32_t Hu = H, Lu = L; float cl = 16.0f;
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:nc_pso("nc_moe_mxfp4_w1_act")];
+            [enc setBuffer:blat offset:0 atIndex:0]; [enc setBuffer:bw1 offset:0 atIndex:1];
+            [enc setBuffer:bs1 offset:0 atIndex:2];  [enc setBuffer:bidx offset:0 atIndex:3];
+            [enc setBuffer:bmid offset:0 atIndex:4]; [enc setBytes:&Hu length:4 atIndex:5];
+            [enc setBytes:&Lu length:4 atIndex:6];   [enc setBytes:&cl length:4 atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake((H + 1) / 2, 10, M) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+            [enc setComputePipelineState:nc_pso("nc_moe_mxfp4_w2_reduce")];
+            [enc setBuffer:bmid offset:0 atIndex:0]; [enc setBuffer:bw2 offset:0 atIndex:1];
+            [enc setBuffer:bs2 offset:0 atIndex:2];  [enc setBuffer:bidx offset:0 atIndex:3];
+            [enc setBuffer:bsc offset:0 atIndex:4];  [enc setBuffer:bout offset:0 atIndex:5];
+            [enc setBytes:&Lu length:4 atIndex:6];   [enc setBytes:&Hu length:4 atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake((L + 1) / 2, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+
+            std::vector<float> mid_got((size_t)M * 10 * H);
+            std::vector<double> mid_ref_h(mid_ref.size());
+            const __fp16* mh = (const __fp16*)[bmid contents];
+            for (size_t i = 0; i < mid_got.size(); ++i) {
+                mid_got[i] = (float)mh[i];
+                mid_ref_h[i] = (double)(float)(__fp16)mid_ref[i];
+            }
+            check("NemoChonk MXFP4 w1+clamped_sq_relu", mid_got.data(), mid_ref_h, 5e-3);
+            check("NemoChonk MXFP4 w2_reduce (M=2)", (const float*)[bout contents], out_ref, 5e-3);
+        }
+
+        // Test 13: GDP 3-Householder Recurrent Scan + Zero-Copy MTP Snapshot parity
+        {
+            const int H = 24, Dk = 128, Dv = 64, R = 3, M = 3;
+            const int d_q = H * Dk, d_k = R * H * Dk, conv_dim = d_q + d_k + R * H * Dv;
+            std::vector<float> mixed((size_t)M * conv_dim);
+            for (auto& v : mixed) v = 0.08f * udist(rng);
+            std::vector<float> gtok((size_t)M * H, 0.92f);
+            std::vector<float> beta((size_t)M * R * H, 0.25f);
+            std::vector<float> st_init((size_t)H * Dv * Dk);
+            for (auto& v : st_init) v = 0.05f * udist(rng);
+
+            // FP64 reference
+            std::vector<double> st((size_t)H * Dv * Dk);
+            for (size_t i = 0; i < st.size(); ++i) st[i] = st_init[i];
+            std::vector<double> y_ref((size_t)M * H * Dv, 0.0);
+            std::vector<double> snap1_ref;
+            for (int m = 0; m < M; ++m) {
+                for (int h = 0; h < H; ++h) {
+                    double g = gtok[(size_t)m * H + h];
+                    for (int dv = 0; dv < Dv; ++dv) {
+                        double* row = &st[((size_t)h * Dv + dv) * Dk];
+                        for (int dk = 0; dk < Dk; ++dk) row[dk] *= g;
+                        for (int r = 0; r < R; ++r) {
+                            const float* kv = &mixed[(size_t)m * conv_dim + d_q + ((size_t)r * H + h) * Dk];
+                            double kv_mem = 0.0;
+                            for (int dk = 0; dk < Dk; ++dk) kv_mem += row[dk] * kv[dk];
+                            double v_val = mixed[(size_t)m * conv_dim + d_q + d_k + ((size_t)r * H + h) * Dv + dv];
+                            double b_val = beta[((size_t)m * R + r) * H + h];
+                            double delta = (v_val - kv_mem) * b_val;
+                            for (int dk = 0; dk < Dk; ++dk) row[dk] += kv[dk] * delta;
+                        }
+                        const float* qv = &mixed[(size_t)m * conv_dim + (size_t)h * Dk];
+                        double out = 0.0;
+                        for (int dk = 0; dk < Dk; ++dk) out += row[dk] * qv[dk];
+                        y_ref[((size_t)m * H + h) * Dv + dv] = out;
+                    }
+                }
+                if (m == 1) snap1_ref = st;
+            }
+
+            id<MTLBuffer> bmix  = to_buf(mixed.data(), mixed.size() * 4);
+            id<MTLBuffer> bg    = to_buf(gtok.data(), gtok.size() * 4);
+            id<MTLBuffer> bb    = to_buf(beta.data(), beta.size() * 4);
+            id<MTLBuffer> bst   = to_buf(st_init.data(), st_init.size() * 4);
+            id<MTLBuffer> bsnap = to_buf(nullptr, (size_t)M * st_init.size() * 4);
+            id<MTLBuffer> by    = to_buf(nullptr, y_ref.size() * 4);
+            uint32_t Mu = M, smode = 1;
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:nc_pso("nc_gdp_householder_scan")];
+            [enc setBuffer:bmix offset:0 atIndex:0];  [enc setBuffer:bg offset:0 atIndex:1];
+            [enc setBuffer:bb offset:0 atIndex:2];    [enc setBuffer:bst offset:0 atIndex:3];
+            [enc setBuffer:bsnap offset:0 atIndex:4]; [enc setBuffer:by offset:0 atIndex:5];
+            [enc setBytes:&Mu length:4 atIndex:6];    [enc setBytes:&smode length:4 atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(Dv / 4, H, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+
+            check("NemoChonk GDP 3-Householder scan (M=3)", (const float*)[by contents], y_ref, 1e-5);
+            check("NemoChonk GDP snap[1] rollback parity",
+                  (const float*)[bsnap contents] + st_init.size(), snap1_ref, 1e-5);
+        }
+
+        // Test 14: WideResidual Read+RMSNorm & LatentMoE Top-10 Router parity
+        {
+            const int D = 3072;
+            std::vector<float> streams(3 * D);
+            std::vector<uint16_t> nw(D);
+            for (auto& v : streams) v = udist(rng);
+            for (auto& w : nw) w = f32_to_bf16(0.5f + 0.5f * udist(rng));
+            float rw[4] = {0.25f, 0.35f, 0.40f, 0.0f};
+            std::vector<double> ref(D);
+            double ss = 0.0;
+            for (int d = 0; d < D; ++d) {
+                double s = streams[d] * rw[0] + streams[D + d] * rw[1] + streams[2 * D + d] * rw[2];
+                ref[d] = s;
+                ss += s * s;
+            }
+            double ir = 1.0 / std::sqrt(ss / D + 1e-5);
+            for (int d = 0; d < D; ++d) ref[d] = ref[d] * ir * bf16_to_f32(nw[d]);
+
+            id<MTLBuffer> bs = to_buf(streams.data(), streams.size() * 4);
+            id<MTLBuffer> bn = to_buf(nw.data(), nw.size() * 2);
+            id<MTLBuffer> bh = to_buf(nullptr, D * 2);
+            id<MTLBuffer> bf = to_buf(nullptr, D * 4);
+            uint32_t Du = D, wf = 1; float eps = 1e-5f;
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:nc_pso("nc_wide_read_rms_norm")];
+            [enc setBuffer:bs offset:0 atIndex:0]; [enc setBuffer:bn offset:0 atIndex:1];
+            [enc setBuffer:bh offset:0 atIndex:2]; [enc setBuffer:bf offset:0 atIndex:3];
+            [enc setBytes:rw length:16 atIndex:4]; [enc setBytes:&Du length:4 atIndex:5];
+            [enc setBytes:&eps length:4 atIndex:6]; [enc setBytes:&wf length:4 atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            check("NemoChonk WideResidual read+RMSNorm", (const float*)[bf contents], ref, 1e-5);
+        }
+
+        // Test 15: LatentMoE Top-10 Router + LayerNorm + DSA Dense MQA parity
+        {
+            std::vector<float> logits(512), rbias(512);
+            for (int i = 0; i < 512; ++i) { logits[i] = 2.0f * udist(rng); rbias[i] = 0.1f * udist(rng); }
+            std::vector<int> perm(512);
+            std::iota(perm.begin(), perm.end(), 0);
+            std::vector<double> probs(512), sel(512);
+            for (int i = 0; i < 512; ++i) {
+                probs[i] = sig_d(logits[i]);
+                sel[i] = probs[i] + rbias[i];
+            }
+            std::sort(perm.begin(), perm.end(), [&](int a, int b) { return sel[a] > sel[b]; });
+            double sum_p = 0.0;
+            for (int k = 0; k < 10; ++k) sum_p += probs[perm[k]];
+            std::vector<double> sc_ref(10);
+            for (int k = 0; k < 10; ++k) sc_ref[k] = (probs[perm[k]] / (sum_p + 1e-20)) * 3.16;
+
+            id<MTLBuffer> bl = to_buf(logits.data(), 512 * 4);
+            id<MTLBuffer> br = to_buf(rbias.data(), 512 * 4);
+            id<MTLBuffer> bi = to_buf(nullptr, 10 * 4);
+            id<MTLBuffer> bs = to_buf(nullptr, 10 * 4);
+            float rscale = 3.16f; uint32_t nw = 1, blg = 0;
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:nc_pso("nc_moe_router_topk10")];
+            [enc setBuffer:bl offset:0 atIndex:0]; [enc setBuffer:br offset:0 atIndex:1];
+            [enc setBuffer:bi offset:0 atIndex:2]; [enc setBuffer:bs offset:0 atIndex:3];
+            [enc setBytes:&rscale length:4 atIndex:4]; [enc setBytes:&nw length:4 atIndex:5];
+            [enc setBytes:&blg length:4 atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+
+            const uint32_t* gidx = (const uint32_t*)[bi contents];
+            bool idx_ok = true;
+            for (int k = 0; k < 10; ++k) if ((int)gidx[k] != perm[k]) idx_ok = false;
+            printf("[%s] %-36s %s\n", idx_ok ? "PASS" : "FAIL", "NemoChonk MoE router top10 (indices)",
+                   idx_ok ? "top10 indices match" : "MISMATCH");
+            if (!idx_ok) ++fails;
+            check("NemoChonk MoE router top10 (scores)", (const float*)[bs contents], sc_ref, 1e-5);
+
+            // LayerNorm (D=128)
+            std::vector<float> ln_in(128);
+            std::vector<uint16_t> ln_w(128), ln_b(128);
+            double mean = 0.0;
+            for (int i = 0; i < 128; ++i) {
+                ln_in[i] = udist(rng);
+                ln_w[i] = f32_to_bf16(0.8f + 0.2f * udist(rng));
+                ln_b[i] = f32_to_bf16(0.1f * udist(rng));
+                mean += ln_in[i];
+            }
+            mean /= 128.0;
+            double var = 0.0;
+            for (int i = 0; i < 128; ++i) { double d = ln_in[i] - mean; var += d * d; }
+            double istd = 1.0 / std::sqrt(var / 128.0 + 1e-6);
+            std::vector<double> ln_ref(128);
+            for (int i = 0; i < 128; ++i) ln_ref[i] = (ln_in[i] - mean) * istd * bf16_to_f32(ln_w[i]) + bf16_to_f32(ln_b[i]);
+            id<MTLBuffer> blin = to_buf(ln_in.data(), 128 * 4);
+            id<MTLBuffer> blw  = to_buf(ln_w.data(), 128 * 2);
+            id<MTLBuffer> blb  = to_buf(ln_b.data(), 128 * 2);
+            id<MTLBuffer> blo  = to_buf(nullptr, 128 * 2);
+            uint32_t Du = 128, ih = 0; float leps = 1e-6f;
+            cb = [queue commandBuffer]; enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:nc_pso("nc_layer_norm")];
+            [enc setBuffer:blin offset:0 atIndex:0]; [enc setBuffer:blw offset:0 atIndex:1];
+            [enc setBuffer:blb offset:0 atIndex:2];  [enc setBuffer:blo offset:0 atIndex:3];
+            [enc setBytes:&Du length:4 atIndex:4];   [enc setBytes:&leps length:4 atIndex:5];
+            [enc setBytes:&ih length:4 atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            std::vector<float> ln_got(128);
+            const __fp16* lh = (const __fp16*)[blo contents];
+            for (int i = 0; i < 128; ++i) ln_got[i] = (float)lh[i];
+            check("NemoChonk LayerNorm (D=128)", ln_got.data(), ln_ref, 2e-3);
+        }
+    }
+
     printf("\n=== SUMMARY: %s (%d failures) ===\n", fails == 0 ? "ALL TESTS PASSED" : "FAILED", fails);
     return fails ? 1 : 0;
 }
