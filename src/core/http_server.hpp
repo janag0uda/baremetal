@@ -3,12 +3,15 @@
 #include "json.hpp"
 #include "tokenizer.hpp"
 #include "types.hpp"
+#include "../models/acemusic/engine.hpp"
 #include <arpa/inet.h>
 #include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -17,6 +20,7 @@
 #include <sstream>
 #include <string>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -115,6 +119,22 @@ static inline std::vector<uint8_t> base64_decode(const std::string& in) {
             out.push_back((uint8_t)((val >> valb) & 0xFF));
             valb -= 8;
         }
+    }
+    return out;
+}
+
+static inline std::string base64_encode(const uint8_t* data, size_t len) {
+    static const char* B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t v = ((uint32_t)data[i]) << 16;
+        if (i + 1 < len) v |= ((uint32_t)data[i + 1]) << 8;
+        if (i + 2 < len) v |= (uint32_t)data[i + 2];
+        out.push_back(B64[(v >> 18) & 63]);
+        out.push_back(B64[(v >> 12) & 63]);
+        out.push_back((i + 1 < len) ? B64[(v >> 6) & 63] : '=');
+        out.push_back((i + 2 < len) ? B64[v & 63] : '=');
     }
     return out;
 }
@@ -442,6 +462,346 @@ class HttpServer {
             << "Connection: close\r\n\r\n"
             << body;
         send_str(fd, oss.str());
+    }
+
+    static std::string music_library_dir() {
+        const char* home = std::getenv("HOME");
+        std::string root = (home ? std::string(home) : std::string(".")) + "/.baremetal";
+        mkdir(root.c_str(), 0755);
+        std::string mdir = root + "/music";
+        mkdir(mdir.c_str(), 0755);
+        return mdir;
+    }
+
+    static bool is_safe_track_id(const std::string& id) {
+        if (id.empty() || id.size() > 80) return false;
+        for (char c : id) {
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '-' || c == '_')) return false;
+        }
+        return true;
+    }
+
+    void send_binary_file(int fd, const std::string& path, const char* mime) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) {
+            send_json(fd, 404, "Not Found", "{\"error\":\"Audio file not found\"}");
+            return;
+        }
+        f.seekg(0, std::ios::end);
+        size_t sz = (size_t)f.tellg();
+        f.seekg(0, std::ios::beg);
+        std::ostringstream oss;
+        oss << "HTTP/1.1 200 OK\r\n"
+            << cors_headers()
+            << "Content-Type: " << mime << "\r\n"
+            << "Content-Length: " << sz << "\r\n"
+            << "Accept-Ranges: bytes\r\n"
+            << "Connection: close\r\n\r\n";
+        if (!send_str(fd, oss.str())) return;
+        char buf[65536];
+        while (f) {
+            f.read(buf, sizeof(buf));
+            std::streamsize n = f.gcount();
+            if (n <= 0) break;
+            if (!send_all(fd, buf, (size_t)n)) break;
+        }
+    }
+
+    void handle_music_library(int fd) {
+        std::string mdir = music_library_dir();
+        DIR* dp = opendir(mdir.c_str());
+        std::vector<std::pair<std::string, std::string>> items;
+        if (dp) {
+            struct dirent* ent;
+            while ((ent = readdir(dp)) != nullptr) {
+                std::string name = ent->d_name;
+                if (name == "." || name == "..") continue;
+                std::string meta_path = mdir + "/" + name + "/meta.json";
+                std::ifstream mf(meta_path);
+                if (!mf) continue;
+                std::string content((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
+                if (!content.empty()) items.push_back({name, std::move(content)});
+            }
+            closedir(dp);
+        }
+        std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::string out = "{\"tracks\":[";
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (i > 0) out += ",";
+            out += items[i].second;
+        }
+        out += "]}";
+        send_json(fd, 200, "OK", out);
+    }
+
+    void handle_music_delete(int fd, const std::string& track_id) {
+        if (!is_safe_track_id(track_id)) {
+            send_json(fd, 400, "Bad Request", "{\"error\":\"Invalid track id\"}");
+            return;
+        }
+        std::string dir = music_library_dir() + "/" + track_id;
+        unlink((dir + "/audio.wav").c_str());
+        unlink((dir + "/audio.mp3").c_str());
+        unlink((dir + "/audio.flac").c_str());
+        unlink((dir + "/meta.json").c_str());
+        rmdir(dir.c_str());
+        send_json(fd, 200, "OK", "{\"deleted\":true}");
+    }
+
+    void handle_music_audio(int fd, const std::string& filename) {
+        size_t dot = filename.rfind('.');
+        if (dot == std::string::npos) {
+            send_json(fd, 400, "Bad Request", "{\"error\":\"Missing extension\"}");
+            return;
+        }
+        std::string tid = filename.substr(0, dot);
+        std::string ext = filename.substr(dot + 1);
+        if (!is_safe_track_id(tid)) {
+            send_json(fd, 400, "Bad Request", "{\"error\":\"Invalid track id\"}");
+            return;
+        }
+        std::string dir = music_library_dir() + "/" + tid;
+        std::string wav = dir + "/audio.wav";
+        if (ext == "wav") {
+            send_binary_file(fd, wav, "audio/wav");
+            return;
+        }
+        if (ext == "mp3" || ext == "flac") {
+            std::string target = dir + "/audio." + ext;
+            if (access(target.c_str(), R_OK) != 0) {
+                if (access(wav.c_str(), R_OK) != 0) {
+                    send_json(fd, 404, "Not Found", "{\"error\":\"Source WAV not found\"}");
+                    return;
+                }
+                std::string cmd = (ext == "mp3")
+                    ? ("/opt/homebrew/bin/ffmpeg -y -loglevel error -i \"" + wav + "\" -codec:a libmp3lame -b:a 320k \"" + target + "\"")
+                    : ("/opt/homebrew/bin/ffmpeg -y -loglevel error -i \"" + wav + "\" -codec:a flac -sample_fmt s32 \"" + target + "\"");
+                if (std::system(cmd.c_str()) != 0 || access(target.c_str(), R_OK) != 0) {
+                    send_json(fd, 500, "Internal Server Error", "{\"error\":\"ffmpeg transcode failed\"}");
+                    return;
+                }
+            }
+            send_binary_file(fd, target, ext == "mp3" ? "audio/mpeg" : "audio/flac");
+            return;
+        }
+        send_json(fd, 400, "Bad Request", "{\"error\":\"Unsupported format\"}");
+    }
+
+    void handle_music_cancel(int fd) {
+        if (arch_ == ModelArch::AceMusic && engine_) {
+            auto* ace = dynamic_cast<acemusic::AceMusicEngine*>(engine_.get());
+            if (ace) ace->cancel_music();
+        }
+        send_json(fd, 200, "OK", "{\"cancelled\":true}");
+    }
+
+    void handle_music_generate(int fd, const std::string& body) {
+        if (state_.load() != 2 || arch_ != ModelArch::AceMusic || !engine_) {
+            send_json(fd, 503, "Service Unavailable", "{\"error\":{\"message\":\"ACE-Music engine not loaded or not ready\"}}");
+            return;
+        }
+        auto* ace = dynamic_cast<acemusic::AceMusicEngine*>(engine_.get());
+        if (!ace) {
+            send_json(fd, 500, "Internal Server Error", "{\"error\":{\"message\":\"Invalid engine type\"}}");
+            return;
+        }
+
+        JsonValue req;
+        try { req = JsonParser::parse(body); } catch (...) {
+            send_json(fd, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON\"}}");
+            return;
+        }
+        if (!req.is_obj()) {
+            send_json(fd, 400, "Bad Request", "{\"error\":{\"message\":\"Expected JSON object\"}}");
+            return;
+        }
+
+        auto get_s = [&](const JsonValue& j, const char* k, const std::string& def = "") -> std::string {
+            return (j.is_obj() && j.contains(k) && j[k].is_str()) ? j[k].as_str() : def;
+        };
+        auto get_b = [&](const JsonValue& j, const char* k, bool def) -> bool {
+            return (j.is_obj() && j.contains(k) && j[k].type == JsonValue::Bool) ? j[k].b : def;
+        };
+        auto get_d = [&](const JsonValue& j, const char* k, double def) -> double {
+            return (j.is_obj() && j.contains(k) && (j[k].type == JsonValue::Int || j[k].type == JsonValue::Double))
+                   ? j[k].as_double(def) : def;
+        };
+        auto get_i = [&](const JsonValue& j, const char* k, int64_t def) -> int64_t {
+            return (j.is_obj() && j.contains(k) && (j[k].type == JsonValue::Int || j[k].type == JsonValue::Double))
+                   ? j[k].as_int(def) : def;
+        };
+        auto parse_stage = [&](const char* k, acemusic::StageSampling def) -> acemusic::StageSampling {
+            if (!req.contains("sampling") || !req["sampling"].is_obj()) return def;
+            const auto& sm = req["sampling"];
+            if (!sm.contains(k) || !sm[k].is_obj()) return def;
+            const auto& s = sm[k];
+            def.temperature        = (float)get_d(s, "temperature", def.temperature);
+            def.top_k              = (int)get_i(s, "top_k", def.top_k);
+            def.top_p              = (float)get_d(s, "top_p", def.top_p);
+            def.repetition_penalty = (float)get_d(s, "repetition_penalty", def.repetition_penalty);
+            def.repetition_window  = (int)get_i(s, "repetition_window", def.repetition_window);
+            return def;
+        };
+
+        acemusic::MusicGenRequest mreq;
+        mreq.caption        = get_s(req, "caption");
+        mreq.lyrics         = get_s(req, "lyrics");
+        mreq.score          = get_s(req, "score");
+        mreq.use_abc        = get_b(req, "use_abc", false);
+        mreq.generate_music = get_b(req, "generate_music", true);
+        mreq.instrumental   = get_b(req, "instrumental", false);
+        mreq.streaming      = get_b(req, "streaming", true);
+        mreq.duration       = get_d(req, "duration", 0.0);
+        mreq.bpm            = get_d(req, "bpm", 0.0);
+        mreq.keyscale       = get_s(req, "keyscale");
+        mreq.timesignature  = get_s(req, "timesignature");
+        mreq.language       = get_s(req, "language");
+        mreq.seed           = get_i(req, "seed", 0);
+        mreq.loop_depth     = (int)get_i(req, "loop_depth", 2);
+        mreq.sampler        = get_s(req, "sampler", "ab3");
+        mreq.dit_steps      = (int)get_i(req, "dit_steps", 15);
+        mreq.cfg_scale      = (float)get_d(req, "cfg_scale", 1.0);
+        mreq.redo           = (int)get_i(req, "redo", 16);
+        mreq.plan_sampling  = parse_stage("plan",  mreq.plan_sampling);
+        mreq.abc_sampling   = parse_stage("abc",   mreq.abc_sampling);
+        mreq.music_sampling = parse_stage("music", mreq.music_sampling);
+        std::string title   = get_s(req, "title");
+
+        bool stream_sse = get_b(req, "stream", true);
+
+        auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        mreq.track_id = "ace-" + std::to_string(now_ms);
+        std::string tdir = music_library_dir() + "/" + mreq.track_id;
+        mkdir(tdir.c_str(), 0755);
+        mreq.out_wav_path = tdir + "/audio.wav";
+
+        std::lock_guard<std::mutex> infer_lock(infer_mu_);
+        busy_.store(true);
+
+        if (stream_sse) {
+            std::string hdr = "HTTP/1.1 200 OK\r\n" + cors_headers() +
+                              "Content-Type: text/event-stream; charset=utf-8\r\n"
+                              "Cache-Control: no-cache\r\n"
+                              "Connection: close\r\n\r\n";
+            if (!send_str(fd, hdr)) { busy_.store(false); return; }
+        }
+
+        std::atomic<bool> client_ok{true};
+        auto emit_sse = [&](const std::string& ev_name, const std::string& json_payload) {
+            if (!stream_sse || !client_ok.load()) return;
+            std::string pkt = "event: " + ev_name + "\ndata: " + json_payload + "\n\n";
+            if (!send_str(fd, pkt)) {
+                client_ok.store(false);
+                ace->cancel_music();
+            }
+        };
+
+        acemusic::MusicCallbacks cb;
+        cb.on_stage = [&](const std::string& st) {
+            emit_sse("stage", "{\"stage\":\"" + json_escape(st) + "\",\"track_id\":\"" + mreq.track_id + "\"}");
+        };
+        cb.on_metadata = [&](const acemusic::PlanMetadata& m) {
+            char dbuf[64];
+            snprintf(dbuf, sizeof(dbuf), "%.2f", m.duration_seconds);
+            std::string j = "{\"bpm\":\"" + json_escape(m.bpm) +
+                            "\",\"caption\":\"" + json_escape(m.caption) +
+                            "\",\"duration\":\"" + json_escape(m.duration) +
+                            "\",\"duration_seconds\":" + dbuf +
+                            ",\"keyscale\":\"" + json_escape(m.keyscale) +
+                            "\",\"language\":\"" + json_escape(m.language) +
+                            "\",\"timesignature\":\"" + json_escape(m.timesignature) +
+                            "\",\"raw_plan\":\"" + json_escape(m.raw_plan) + "\"}";
+            emit_sse("metadata", j);
+        };
+        cb.on_abc = [&](const std::string& abc) {
+            emit_sse("abc", "{\"abc\":\"" + json_escape(abc) + "\"}");
+        };
+        cb.on_lm_progress = [&](const std::string& st, int toks, double sec, double tps) {
+            char buf[256];
+            snprintf(buf, sizeof(buf), "{\"stage\":\"%s\",\"tokens\":%d,\"seconds\":%.2f,\"tok_s\":%.1f}",
+                     json_escape(st).c_str(), toks, sec, tps);
+            emit_sse("lm_progress", buf);
+        };
+        cb.on_dit_progress = [&](int win_idx, int step, int total) {
+            char buf[192];
+            snprintf(buf, sizeof(buf), "{\"window\":%d,\"step\":%d,\"total_steps\":%d}", win_idx, step, total);
+            emit_sse("dit_progress", buf);
+        };
+        cb.on_audio_chunk = [&](const float* pcm, size_t n_frames, size_t start_frame) {
+            if (!stream_sse || !client_ok.load() || n_frames == 0) return;
+            const size_t slice_max = 96000;
+            for (size_t off = 0; off < n_frames; off += slice_max) {
+                size_t cnt = std::min(slice_max, n_frames - off);
+                std::vector<int16_t> i16(cnt * 2);
+                for (size_t i = 0; i < cnt * 2; ++i) {
+                    float v = std::clamp(pcm[(off * 2) + i], -1.0f, 1.0f);
+                    i16[i] = (int16_t)std::lrint(v * 32767.0f);
+                }
+                std::string b64 = base64_encode((const uint8_t*)i16.data(), i16.size() * sizeof(int16_t));
+                std::string j = "{\"sample_rate\":48000,\"channels\":2,\"start_frame\":" +
+                                std::to_string(start_frame + off) + ",\"frames\":" + std::to_string(cnt) +
+                                ",\"pcm16_b64\":\"" + b64 + "\"}";
+                emit_sse("audio_chunk", j);
+            }
+        };
+
+        acemusic::MusicGenResult res = ace->generate_music(mreq, cb);
+        busy_.store(false);
+
+        if (res.cancelled) {
+            if (stream_sse) emit_sse("cancelled", "{\"track_id\":\"" + mreq.track_id + "\"}");
+            else send_json(fd, 499, "Cancelled", "{\"cancelled\":true}");
+            return;
+        }
+        if (!res.ok) {
+            std::string ej = "{\"error\":\"" + json_escape(res.error) + "\"}";
+            if (stream_sse) emit_sse("error", ej);
+            else send_json(fd, 500, "Internal Server Error", ej);
+            return;
+        }
+
+        double rtf = (res.duration_sec > 0.0) ? ((res.total_ms / 1000.0) / res.duration_sec) : 0.0;
+        std::string track_title = !title.empty() ? title :
+            (mreq.caption.size() > 48 ? mreq.caption.substr(0, 48) + "..." : mreq.caption);
+        char sbuf[512];
+        snprintf(sbuf, sizeof(sbuf),
+                 "\"duration_sec\":%.2f,\"music_frames\":%d,\"seed\":%lld,"
+                 "\"lm_ms\":%.1f,\"dit_ms\":%.1f,\"dec_ms\":%.1f,\"total_ms\":%.1f,\"rtf\":%.3f,"
+                 "\"created_ms\":%lld,\"loop_depth\":%d,\"dit_steps\":%d,\"cfg_scale\":%.2f,\"redo\":%d",
+                 res.duration_sec, res.music_frames, (long long)res.seed,
+                 res.lm_ms, res.dit_ms, res.dec_ms, res.total_ms, rtf,
+                 (long long)now_ms, mreq.loop_depth, mreq.dit_steps, mreq.cfg_scale, mreq.redo);
+
+        std::string meta_json =
+            "{\"id\":\"" + res.track_id +
+            "\",\"title\":\"" + json_escape(track_title) +
+            "\",\"caption\":\"" + json_escape(mreq.caption) +
+            "\",\"lyrics\":\"" + json_escape(mreq.lyrics) +
+            "\",\"sampler\":\"" + json_escape(mreq.sampler) +
+            "\",\"wav_path\":\"" + json_escape(res.wav_path) +
+            "\",\"audio_url\":\"/v1/music/audio/" + res.track_id + ".wav\"," +
+            std::string(sbuf) +
+            ",\"metadata\":{\"bpm\":\"" + json_escape(res.meta.bpm) +
+            "\",\"caption\":\"" + json_escape(res.meta.caption) +
+            "\",\"duration\":\"" + json_escape(res.meta.duration) +
+            "\",\"keyscale\":\"" + json_escape(res.meta.keyscale) +
+            "\",\"language\":\"" + json_escape(res.meta.language) +
+            "\",\"timesignature\":\"" + json_escape(res.meta.timesignature) +
+            "\",\"raw_plan\":\"" + json_escape(res.meta.raw_plan) +
+            "\"},\"abc\":\"" + json_escape(res.abc_score) + "\"}";
+
+        {
+            std::ofstream mf(tdir + "/meta.json", std::ios::binary);
+            if (mf) mf << meta_json;
+        }
+
+        if (stream_sse) {
+            emit_sse("done", meta_json);
+        } else {
+            send_json(fd, 200, "OK", meta_json);
+        }
     }
 
     void handle_health(int fd) {
@@ -1467,6 +1827,16 @@ class HttpServer {
             handle_chat_completions(fd, body);
         } else if (method == "POST" && (path == "/v1/completions" || path == "/completions")) {
             handle_completions(fd, body);
+        } else if (method == "POST" && path == "/v1/music/generate") {
+            handle_music_generate(fd, body);
+        } else if (method == "POST" && path == "/v1/music/cancel") {
+            handle_music_cancel(fd);
+        } else if (method == "GET" && path == "/v1/music/library") {
+            handle_music_library(fd);
+        } else if (method == "DELETE" && path.rfind("/v1/music/track/", 0) == 0) {
+            handle_music_delete(fd, path.substr(16));
+        } else if (method == "GET" && path.rfind("/v1/music/audio/", 0) == 0) {
+            handle_music_audio(fd, path.substr(16));
         } else {
             send_json(fd, 404, "Not Found", "{\"error\":{\"message\":\"Not found\"}}");
         }

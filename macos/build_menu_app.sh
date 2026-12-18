@@ -43,8 +43,10 @@ EOF
 
 swiftc -O -parse-as-library \
     -target arm64-apple-macosx14.0 \
-    -framework SwiftUI -framework AppKit -framework Foundation \
+    -framework SwiftUI -framework AppKit -framework Foundation -framework AVFoundation \
     "$ROOT/macos/BaremetalMenu.swift" \
+    "$ROOT/macos/MusicStudioModel.swift" \
+    "$ROOT/macos/StudioWindowView.swift" \
     -o "$APP/Contents/MacOS/BaremetalMenu"
 
 echo "Built $APP successfully!"

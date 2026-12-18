@@ -1,5 +1,6 @@
 #import "core/engine.hpp"
 #import "core/http_server.hpp"
+#import "models/acemusic/engine.hpp"
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -45,7 +46,25 @@ static void print_usage(const char* prog) {
         "  --no-dflash         Disable DFlash 2 speculative decoding\n"
         "\nQwen3.8-Flash-Next options:\n"
         "  --mtp <k>           MTP speculative draft depth (default: 3, 0 = disabled)\n"
-        "  --no-engram         Disable SSD Engram table lookups\n",
+        "  --no-engram         Disable SSD Engram table lookups\n"
+        "\nACE-Music-V1-Flash options:\n"
+        "  --caption <text>    Music style / caption prompt\n"
+        "  --lyrics <text>     Lyrics text (or --lyrics-file <path>)\n"
+        "  --duration <sec>    Target duration in seconds (default: auto)\n"
+        "  --bpm <n>           Force tempo BPM\n"
+        "  --key <str>         Force key/scale (e.g. 'C minor')\n"
+        "  --time-sig <str>    Force time signature (e.g. '4/4')\n"
+        "  --lang <code>       Vocal language code (e.g. 'hi', 'en', 'zxx')\n"
+        "  --seed <n>          RNG seed\n"
+        "  --loop-depth <1..3> LM loop depth (default: 2)\n"
+        "  --abc               Enable ABC score generation stage\n"
+        "  --sampler <name>    DiT ODE sampler: ab3 (default), euler16, euler50\n"
+        "  --dit-steps <n>     DiT flow steps (default: 15)\n"
+        "  --cfg <f>           CFG/APG guidance scale (default: 1.0)\n"
+        "  --redo <n>          Streaming overlap redo frames: 12, 16 (default), 32\n"
+        "  --whole-song        Disable streaming windows (full-context DiT)\n"
+        "  --instrumental      Force instrumental track\n"
+        "  --out <wav>         Output 24-bit mastered WAV path (default: ace_out.wav)\n",
         prog);
 }
 
@@ -145,6 +164,11 @@ int main(int argc, char** argv) {
     bool quiet = false;
     std::vector<std::string> image_paths;
 
+    // ACE-Music CLI options
+    baremetal::acemusic::MusicGenRequest mreq;
+    mreq.out_wav_path = "ace_out.wav";
+    bool has_music_cli = false;
+
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
         if (!strcmp(a, "--model") && i + 1 < argc) lopts.model_dir = argv[++i];
@@ -175,6 +199,28 @@ int main(int argc, char** argv) {
         else if (!strcmp(a, "--no-warm")) { lopts.warm_pages = false; warm_set = true; }
         else if (!strcmp(a, "--prefill-bound-ms") && i + 1 < argc) lopts.prefill_bound_ms = atoi(argv[++i]);
         else if (!strcmp(a, "--keep-alive") && i + 1 < argc) { lopts.keep_alive_sec = atof(argv[++i]); keep_alive_set = true; }
+        else if (!strcmp(a, "--caption") && i + 1 < argc) { mreq.caption = argv[++i]; has_music_cli = true; }
+        else if (!strcmp(a, "--lyrics") && i + 1 < argc) { mreq.lyrics = argv[++i]; has_music_cli = true; }
+        else if (!strcmp(a, "--lyrics-file") && i + 1 < argc) {
+            std::ifstream lf(argv[++i]);
+            if (lf) mreq.lyrics.assign((std::istreambuf_iterator<char>(lf)), std::istreambuf_iterator<char>());
+            has_music_cli = true;
+        }
+        else if (!strcmp(a, "--duration") && i + 1 < argc) { mreq.duration = atof(argv[++i]); has_music_cli = true; }
+        else if (!strcmp(a, "--bpm") && i + 1 < argc) { mreq.bpm = atof(argv[++i]); has_music_cli = true; }
+        else if (!strcmp(a, "--key") && i + 1 < argc) { mreq.keyscale = argv[++i]; has_music_cli = true; }
+        else if (!strcmp(a, "--time-sig") && i + 1 < argc) { mreq.timesignature = argv[++i]; has_music_cli = true; }
+        else if (!strcmp(a, "--lang") && i + 1 < argc) { mreq.language = argv[++i]; has_music_cli = true; }
+        else if (!strcmp(a, "--seed") && i + 1 < argc) { mreq.seed = atoll(argv[++i]); has_music_cli = true; }
+        else if (!strcmp(a, "--loop-depth") && i + 1 < argc) { mreq.loop_depth = atoi(argv[++i]); has_music_cli = true; }
+        else if (!strcmp(a, "--abc")) { mreq.use_abc = true; has_music_cli = true; }
+        else if (!strcmp(a, "--sampler") && i + 1 < argc) { mreq.sampler = argv[++i]; has_music_cli = true; }
+        else if (!strcmp(a, "--dit-steps") && i + 1 < argc) { mreq.dit_steps = atoi(argv[++i]); has_music_cli = true; }
+        else if (!strcmp(a, "--cfg") && i + 1 < argc) { mreq.cfg_scale = (float)atof(argv[++i]); has_music_cli = true; }
+        else if (!strcmp(a, "--redo") && i + 1 < argc) { mreq.redo = atoi(argv[++i]); has_music_cli = true; }
+        else if (!strcmp(a, "--whole-song")) { mreq.streaming = false; has_music_cli = true; }
+        else if (!strcmp(a, "--instrumental")) { mreq.instrumental = true; has_music_cli = true; }
+        else if (!strcmp(a, "--out") && i + 1 < argc) { mreq.out_wav_path = argv[++i]; has_music_cli = true; }
         else if (!strcmp(a, "--quiet")) quiet = true;
         else if (!strcmp(a, "--help") || !strcmp(a, "-h")) { print_usage(argv[0]); return 0; }
         else {
@@ -195,7 +241,8 @@ int main(int argc, char** argv) {
     }
 
     if (!ctx_set) {
-        if (serve) lopts.max_ctx = 131072;
+        if (arch == baremetal::ModelArch::AceMusic) lopts.max_ctx = 16384;
+        else if (serve) lopts.max_ctx = 131072;
         else lopts.max_ctx = (arch == baremetal::ModelArch::Qwen38FlashNext || arch == baremetal::ModelArch::NemoChonk) ? 16384 : 8192;
     }
     if (!mtp_set && arch == baremetal::ModelArch::NemoChonk) {
@@ -231,6 +278,39 @@ int main(int argc, char** argv) {
             baremetal::arch_label(arch), baremetal::arch_name(arch), info.spec_mode.c_str(),
             (double)info.core_weight_bytes / 1e9, info.max_ctx,
             std::chrono::duration<double, std::milli>(t_load - t0).count());
+
+    if (arch == baremetal::ModelArch::AceMusic && !run_profile) {
+        auto* ace = dynamic_cast<baremetal::acemusic::AceMusicEngine*>(eng.get());
+        if (!ace) return 1;
+        if (mreq.caption.empty()) mreq.caption = prompt;
+        (void)has_music_cli;
+        baremetal::acemusic::MusicCallbacks mcb;
+        mcb.on_stage = [](const std::string& st) {
+            fprintf(stderr, "[acemusic] Stage: %s\n", st.c_str());
+        };
+        mcb.on_metadata = [](const baremetal::acemusic::PlanMetadata& m) {
+            fprintf(stderr, "[acemusic] Plan -> bpm=%s | key=%s | sig=%s | dur=%.1fs | lang=%s\n",
+                    m.bpm.c_str(), m.keyscale.c_str(), m.timesignature.c_str(), m.duration_seconds, m.language.c_str());
+        };
+        mcb.on_lm_progress = [](const std::string& st, int toks, double sec, double tps) {
+            fprintf(stderr, "  [LM/%s] %d tok in %.1fs (%.1f tok/s)\n", st.c_str(), toks, sec, tps);
+        };
+        mcb.on_audio_chunk = [](const float*, size_t n_fr, size_t start_fr) {
+            fprintf(stderr, "  [Stream] emitted %.2fs audio (total %.2fs)\n",
+                    (double)n_fr / 48000.0, (double)(start_fr + n_fr) / 48000.0);
+        };
+        auto mres = ace->generate_music(mreq, mcb);
+        if (!mres.ok) {
+            fprintf(stderr, "[acemusic] FAILED: %s\n", mres.error.c_str());
+            return 1;
+        }
+        double rtf = (mres.duration_sec > 0.0) ? ((mres.total_ms / 1000.0) / mres.duration_sec) : 0.0;
+        printf("[acemusic] Saved %s (%.2fs, 48kHz 24-bit stereo, %d frames, seed=%lld)\n"
+               "           LM=%.0fms | DiT=%.0fms | Dec=%.0fms | Total=%.0fms (RTF=%.3fx)\n",
+               mres.wav_path.c_str(), mres.duration_sec, mres.music_frames, (long long)mres.seed,
+               mres.lm_ms, mres.dit_ms, mres.dec_ms, mres.total_ms, rtf);
+        return 0;
+    }
 
     if (run_bench) {
         // 1. Warmup

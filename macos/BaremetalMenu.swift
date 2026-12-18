@@ -598,13 +598,16 @@ final class BaremetalViewModel: ObservableObject {
 
 // MARK: - Theme Palette (Obsidian & Molten Copper)
 
-private enum BMTheme {
+enum BMTheme {
     static let bg = Color(red: 0.055, green: 0.060, blue: 0.072)
     static let card = Color(red: 0.095, green: 0.102, blue: 0.120)
     static let border = Color.white.opacity(0.08)
     static let accent = Color(red: 0.96, green: 0.56, blue: 0.22)     // Molten Copper
     static let cyan = Color(red: 0.24, green: 0.84, blue: 0.92)       // Electric Cyan
     static let green = Color(red: 0.32, green: 0.90, blue: 0.54)
+    static let amber = Color(red: 0.98, green: 0.76, blue: 0.24)
+    static let purple = Color(red: 0.68, green: 0.48, blue: 1.00)
+    static let red = Color(red: 0.95, green: 0.32, blue: 0.36)
     static let textPrimary = Color(red: 0.95, green: 0.96, blue: 0.98)
     static let textMuted = Color(red: 0.58, green: 0.62, blue: 0.70)
 }
@@ -613,6 +616,7 @@ private enum BMTheme {
 
 struct BaremetalPopoverView: View {
     @ObservedObject var vm: BaremetalViewModel
+    @ObservedObject var musicVM: MusicStudioViewModel
     @State private var showControls = false
 
     var body: some View {
@@ -975,9 +979,27 @@ struct BaremetalPopoverView: View {
 
             // Action Footer
             HStack(spacing: 8) {
-                footerBtn(vm.copiedURL ? "Copied /v1" : "Copy URL",
+                Button(action: { StudioWindowManager.shared.open(llmVM: vm, musicVM: musicVM, initialTab: .music) }) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "waveform.circle.fill")
+                            .font(.system(size: 11.5, weight: .bold))
+                        Text("Music Studio")
+                            .font(.system(size: 10.5, weight: .bold))
+                    }
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5.5)
+                    .background(LinearGradient(colors: [BMTheme.accent, Color(red: 1.0, green: 0.38, blue: 0.42)],
+                                               startPoint: .leading, endPoint: .trailing))
+                    .cornerRadius(6)
+                }
+                .buttonStyle(.plain)
+
+                footerBtn("Studio", icon: "macwindow") {
+                    StudioWindowManager.shared.open(llmVM: vm, musicVM: musicVM, initialTab: .llm)
+                }
+                footerBtn(vm.copiedURL ? "Copied" : "/v1",
                           icon: vm.copiedURL ? "checkmark" : "doc.on.doc") { vm.copyEndpoint() }
-                footerBtn("Showcase", icon: "chart.bar.xaxis") { vm.openShowcase() }
                 footerBtn("Logs", icon: "doc.text") { vm.openLogs() }
                 Spacer()
                 Button(action: { NSApp.terminate(nil) }) {
@@ -1056,20 +1078,59 @@ struct BaremetalPopoverView: View {
 
 // MARK: - App Entrypoint
 
+@MainActor
+final class BaremetalAppState {
+    static let shared = BaremetalAppState()
+    let llmVM = BaremetalViewModel()
+    let musicVM = MusicStudioViewModel()
+}
+
+final class BaremetalAppDelegate: NSObject, NSApplicationDelegate {
+    @MainActor
+    func openStudio(_ tab: StudioTab = .music) {
+        let s = BaremetalAppState.shared
+        StudioWindowManager.shared.open(llmVM: s.llmVM, musicVM: s.musicVM, initialTab: tab)
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            Task { @MainActor in self.openStudio(.music) }
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            Task { @MainActor in self.openStudio(.music) }
+        }
+        return true
+    }
+}
+
 @main
 struct BaremetalMenuApp: App {
-    @StateObject private var vm = BaremetalViewModel()
+    @NSApplicationDelegateAdaptor(BaremetalAppDelegate.self) var appDelegate
+    @ObservedObject private var vm = BaremetalAppState.shared.llmVM
+    @ObservedObject private var musicVM = BaremetalAppState.shared.musicVM
 
     var body: some Scene {
         MenuBarExtra {
-            BaremetalPopoverView(vm: vm)
+            BaremetalPopoverView(vm: vm, musicVM: musicVM)
         } label: {
             HStack(spacing: 4) {
-                Image(systemName: vm.isOnline ? "bolt.fill" : "bolt.slash")
-                Text(vm.menuBarLabel)
+                Image(systemName: (vm.isOnline || musicVM.isOnline) ? "bolt.fill" : "bolt.slash")
+                Text(menuLabel)
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
             }
         }
         .menuBarExtraStyle(.window)
+    }
+
+    private var menuLabel: String {
+        if musicVM.isGenerating {
+            return "♪ \(musicVM.currentStage.uppercased())"
+        }
+        if vm.isOnline { return vm.menuBarLabel }
+        if musicVM.isOnline { return "♪ ACE" }
+        return vm.menuBarLabel
     }
 }

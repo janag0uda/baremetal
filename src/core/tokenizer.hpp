@@ -19,6 +19,7 @@ class QwenTokenizer {
     std::vector<std::string> id_to_token_;
     std::unordered_map<std::string, int32_t> merge_ranks_;
     std::vector<std::pair<std::string, int32_t>> special_tokens_;
+    std::vector<uint8_t> is_added_token_;
     bool tiktoken_mode_ = false;
     bool tekken_mode_ = false;
     int32_t tekken_num_special_ = 1000;
@@ -466,6 +467,11 @@ public:
     int32_t im_start_id = 248045;
     int32_t im_end_id = 248046;
     bool is_tekken() const { return tekken_mode_; }
+    int32_t vocab_size() const { return (int32_t)id_to_token_.size(); }
+    int32_t token_to_id(const std::string& tok) const {
+        auto it = token_to_id_.find(tok);
+        return (it == token_to_id_.end()) ? -1 : it->second;
+    }
 
     // Ultra-fast zero-DOM streaming loader for Mistral Tekken v15 (tekken.json, ~32 MB in ~40 ms)
     bool load_tekken(const std::string& model_dir) {
@@ -681,19 +687,28 @@ public:
             }
         }
         id_to_token_.resize((size_t)max_id + 1);
+        is_added_token_.assign((size_t)max_id + 1, 0);
         token_to_id_.reserve(vocab.size() + 64);
         for (const auto& kv : vocab) {
             int32_t id = (int32_t)kv.second.as_int();
             token_to_id_[kv.first] = id;
             id_to_token_[id] = kv.first;
         }
+        auto is_music_code_token = [](const std::string& s) -> bool {
+            if (s.size() != 9 || s[0] != '<' || s[1] != '|' || s[7] != '|' || s[8] != '>') return false;
+            for (int k = 2; k < 7; ++k) if (s[k] < '0' || s[k] > '9') return false;
+            return true;
+        };
         if (root.contains("added_tokens")) {
             for (const auto& at : root["added_tokens"].arr) {
                 int32_t id = (int32_t)at["id"].as_int();
                 const std::string& content_str = at["content"].as_str();
                 token_to_id_[content_str] = id;
                 id_to_token_[id] = content_str;
-                special_tokens_.push_back({content_str, id});
+                if (id >= 0 && (size_t)id < is_added_token_.size()) is_added_token_[id] = 1;
+                if (!is_music_code_token(content_str)) {
+                    special_tokens_.push_back({content_str, id});
+                }
                 if (content_str == "<|endoftext|>") eos_id = id;
                 if (content_str == "<|im_start|>") im_start_id = id;
                 if (content_str == "<|im_end|>") im_end_id = id;
@@ -751,6 +766,7 @@ public:
         if (id < 0 || (size_t)id >= id_to_token_.size()) return "";
         const std::string& tok = id_to_token_[id];
         if (tekken_mode_) return tok;
+        if ((size_t)id < is_added_token_.size() && is_added_token_[id]) return tok;
         for (const auto& sp : special_tokens_) {
             if (sp.second == id) return tok;
         }

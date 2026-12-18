@@ -69,6 +69,10 @@ inline ModelArch detect_arch(const std::string& model_dir) {
     ss << f.rdbuf();
     try {
         JsonValue j = JsonParser::parse(ss.str());
+        if (j.contains("model") && j["model"].is_str() &&
+            j["model"].as_str().find("ace-music") != std::string::npos) {
+            return ModelArch::AceMusic;
+        }
         std::string mt = j.contains("model_type") && j["model_type"].is_str() ? j["model_type"].as_str() : "";
         std::string tmt;
         if (j.contains("text_config") && j["text_config"].is_obj()) {
@@ -89,16 +93,18 @@ inline ModelArch detect_arch(const std::string& model_dir) {
     return ModelArch::Unknown;
 }
 
-// Backend factories (implemented in src/models/{qwen4,flash_next,nemochonk}/engine.mm).
+// Backend factories (implemented in src/models/{qwen4,flash_next,nemochonk,acemusic}/engine.mm).
 std::unique_ptr<ModelEngine> create_qwen4_engine();
 std::unique_ptr<ModelEngine> create_flash_next_engine();
 std::unique_ptr<ModelEngine> create_nemochonk_engine();
+namespace acemusic { std::unique_ptr<ModelEngine> create_acemusic_engine(); }
 
 inline std::unique_ptr<ModelEngine> create_engine(ModelArch arch) {
     switch (arch) {
         case ModelArch::Qwen4Moe: return create_qwen4_engine();
         case ModelArch::Qwen38FlashNext: return create_flash_next_engine();
         case ModelArch::NemoChonk: return create_nemochonk_engine();
+        case ModelArch::AceMusic: return acemusic::create_acemusic_engine();
         default: return nullptr;
     }
 }

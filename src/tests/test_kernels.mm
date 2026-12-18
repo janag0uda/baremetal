@@ -1,11 +1,13 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include "../models/acemusic/dsp.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <random>
 #include <string>
 #include <vector>
@@ -1381,6 +1383,468 @@ int main() {
                 printf("[%s] %-36s %s\n", ok3 ? "PASS" : "FAIL", "NemoChonk Fused LM-Head AMX32 (M=3)",
                        ok3 ? "3/3 exact argmax match" : "MISMATCH");
                 if (!ok3) ++fails;
+            }
+        }
+    }
+
+    // =========================================================================
+    // ACE-Music-V1-Flash Metal Kernels & DSP Parity Tests
+    // =========================================================================
+    {
+        printf("\n=== ACE-Music-V1-Flash Metal + DSP Parity Tests ===\n");
+        std::string ace_src;
+        {
+            std::ifstream af("src/models/acemusic/kernels.metal");
+            if (af) ace_src.assign((std::istreambuf_iterator<char>(af)), std::istreambuf_iterator<char>());
+        }
+        if (ace_src.empty()) {
+            printf("[FAIL] Could not read src/models/acemusic/kernels.metal\n");
+            ++fails;
+        } else {
+            MTLCompileOptions* aopts = [[MTLCompileOptions alloc] init];
+            aopts.mathMode = MTLMathModeFast;
+            NSError* aerr = nil;
+            id<MTLLibrary> alib = [dev newLibraryWithSource:[NSString stringWithUTF8String:ace_src.c_str()]
+                                                       options:aopts error:&aerr];
+            if (!alib) {
+                printf("[FAIL] ACE-Music Metal compile failed: %s\n", [[aerr localizedDescription] UTF8String]);
+                ++fails;
+            } else {
+                auto ace_pso = [&](const char* name) -> id<MTLComputePipelineState> {
+                    id<MTLFunction> fn = [alib newFunctionWithName:[NSString stringWithUTF8String:name]];
+                    NSError* e = nil;
+                    return fn ? [dev newComputePipelineStateWithFunction:fn error:&e] : nil;
+                };
+
+                // Test A1: Threefry2x32-20 Seeded Noise statistics & reproducibility
+                {
+                    auto n1 = baremetal::acemusic::mlx_seeded_normal(16384, 42);
+                    auto n2 = baremetal::acemusic::mlx_seeded_normal(16384, 42);
+                    double sum = 0.0, sq = 0.0;
+                    bool exact_eq = true;
+                    for (size_t i = 0; i < n1.size(); ++i) {
+                        if (n1[i] != n2[i]) exact_eq = false;
+                        sum += n1[i];
+                        sq += (double)n1[i] * n1[i];
+                    }
+                    double mean = sum / n1.size();
+                    double var = sq / n1.size() - mean * mean;
+                    bool ok = exact_eq && std::fabs(mean) < 0.05 && std::fabs(var - 1.0) < 0.08;
+                    printf("[%s] %-36s mean=%.4f var=%.4f\n", ok ? "PASS" : "FAIL",
+                           "ACE Threefry2x32-20 seeded normal", mean, var);
+                    if (!ok) ++fails;
+                }
+
+                // Test A2: Accelerate vDSP FastISTFT vs exact double-precision naive IDFT + Hann OLA
+                {
+                    const int N = 256, hop = 64, frames = 6, bins = N / 2;
+                    const int samples = (frames - 1) * hop;
+                    std::vector<float> spec((size_t)frames * bins * 2);
+                    for (int t = 0; t < frames; ++t) {
+                        for (int k = 0; k < bins; ++k) {
+                            spec[((size_t)t * bins + k) * 2 + 0] = (float)(0.5 * udist(rng));
+                            spec[((size_t)t * bins + k) * 2 + 1] = (k == 0) ? 0.0f : (float)(0.5 * udist(rng));
+                        }
+                    }
+                    baremetal::acemusic::FastISTFT istft;
+                    istft.init(N, hop);
+                    std::vector<float> got(samples, 0.0f);
+                    istft.run_interleaved(spec.data(), frames, samples, got.data(), 1);
+
+                    // Exact double-precision reference IDFT + periodic Hann overlap-add (center=True)
+                    const double pi = std::acos(-1.0);
+                    std::vector<double> win(N), sum_buf((size_t)N + (frames - 1) * hop, 0.0), env_buf((size_t)N + (frames - 1) * hop, 0.0);
+                    for (int n = 0; n < N; ++n) win[n] = 0.5 - 0.5 * std::cos(2.0 * pi * n / N);
+                    for (int t = 0; t < frames; ++t) {
+                        for (int n = 0; n < N; ++n) {
+                            double val = spec[(size_t)t * bins * 2 + 0]; // DC
+                            for (int k = 1; k < bins; ++k) {
+                                double ang = 2.0 * pi * k * n / N;
+                                double re = spec[((size_t)t * bins + k) * 2 + 0];
+                                double im = spec[((size_t)t * bins + k) * 2 + 1];
+                                val += 2.0 * (re * std::cos(ang) - im * std::sin(ang));
+                            }
+                            val /= (double)N;
+                            sum_buf[(size_t)t * hop + n] += val * win[n];
+                            env_buf[(size_t)t * hop + n] += win[n] * win[n];
+                        }
+                    }
+                    double max_err = 0.0;
+                    for (int i = 0; i < samples; ++i) {
+                        double ref = (env_buf[i + N / 2] > 1e-12) ? (sum_buf[i + N / 2] / env_buf[i + N / 2]) : 0.0;
+                        max_err = std::max(max_err, std::fabs((double)got[i] - ref));
+                    }
+                    bool ok = max_err < 1e-5;
+                    printf("[%s] %-36s max_err=%.2e\n", ok ? "PASS" : "FAIL",
+                           "ACE Accelerate vDSP FastISTFT", max_err);
+                    if (!ok) ++fails;
+                }
+
+                // Test A3: Loop Boundary (orthoinj, first visit + second visit)
+                {
+                    const uint32_t T = 3, D = 2048, start_pos = 5;
+                    const float oeps = 1e-6f;
+                    std::vector<float> hidden((size_t)T * D), proj((size_t)T * D), scale(D), decay(D);
+                    std::vector<uint16_t> init_st((size_t)16 * D);
+                    for (auto& v : hidden) v = (float)(0.5 * udist(rng));
+                    for (auto& v : proj)   v = (float)(0.5 * udist(rng));
+                    for (auto& v : scale)  v = (float)(0.3 + 0.5 * std::fabs(udist(rng)));
+                    for (auto& v : decay)  v = (float)(0.2 + 0.6 * std::fabs(udist(rng)));
+                    for (auto& v : init_st) v = f32_to_bf16((float)(0.4 * udist(rng)));
+
+                    // CPU reference: visit 0 then visit 1
+                    std::vector<float> ref_h = hidden, ref_w((size_t)T * D);
+                    for (int visit = 0; visit < 2; ++visit) {
+                        for (uint32_t t = 0; t < T; ++t) {
+                            double va = 0.0, aa = 0.0;
+                            for (uint32_t d = 0; d < D; ++d) {
+                                size_t idx = (size_t)t * D + d;
+                                float wv = (visit == 0) ? (proj[idx] * scale[d]) : ref_w[idx];
+                                if (visit == 0) ref_w[idx] = wv;
+                                float st = (visit == 0) ? bf16_to_f32(init_st[(size_t)(start_pos + t) * D + d]) : ref_h[idx];
+                                float ret = st * decay[d];
+                                va += (double)ret * wv;
+                                aa += (double)wv * wv;
+                            }
+                            double coeff = va / (aa + oeps);
+                            for (uint32_t d = 0; d < D; ++d) {
+                                size_t idx = (size_t)t * D + d;
+                                float wv = ref_w[idx];
+                                float st = (visit == 0) ? bf16_to_f32(init_st[(size_t)(start_pos + t) * D + d]) : ref_h[idx];
+                                float ret = st * decay[d];
+                                ref_h[idx] = (float)((ret - coeff * wv) + wv);
+                            }
+                        }
+                    }
+
+                    id<MTLBuffer> bh = to_buf(hidden.data(), hidden.size() * 4);
+                    id<MTLBuffer> bp = to_buf(proj.data(), proj.size() * 4);
+                    id<MTLBuffer> bw = to_buf(nullptr, hidden.size() * 4);
+                    id<MTLBuffer> bi = to_buf(init_st.data(), init_st.size() * 2);
+                    id<MTLBuffer> bs = to_buf(scale.data(), scale.size() * 4);
+                    id<MTLBuffer> bd = to_buf(decay.data(), decay.size() * 4);
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:ace_pso("ace_loop_boundary")];
+                    for (uint32_t is_first : {1u, 0u}) {
+                        [enc setBuffer:bh offset:0 atIndex:0]; [enc setBuffer:bp offset:0 atIndex:1];
+                        [enc setBuffer:bw offset:0 atIndex:2]; [enc setBuffer:bi offset:0 atIndex:3];
+                        [enc setBuffer:bs offset:0 atIndex:4]; [enc setBuffer:bd offset:0 atIndex:5];
+                        [enc setBytes:&D length:4 atIndex:6]; [enc setBytes:&start_pos length:4 atIndex:7];
+                        [enc setBytes:&is_first length:4 atIndex:8]; [enc setBytes:&oeps length:4 atIndex:9];
+                        [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    const float* got = (const float*)[bh contents];
+                    double max_err = 0.0;
+                    for (size_t i = 0; i < ref_h.size(); ++i) max_err = std::max(max_err, std::fabs((double)got[i] - (double)ref_h[i]));
+                    bool ok = max_err < 1e-4;
+                    printf("[%s] %-36s max_err=%.2e\n", ok ? "PASS" : "FAIL",
+                           "ACE Loop Boundary (orthoinj v0+v1)", max_err);
+                    if (!ok) ++fails;
+                }
+
+                // Test A4: Bidirectional Qwen3.5 GDN (reverse scan + refiner_q capture)
+                {
+                    const uint32_t T = 6, valid_len = 5;
+                    const float eps = 1e-6f;
+                    std::vector<float> qkv((size_t)T * 6144), a_in((size_t)T * 16), b_in((size_t)T * 16), z_in((size_t)T * 2048);
+                    std::vector<uint16_t> conv_w(6144 * 4), A_log(16), dt_bias(16), norm_w(128);
+                    for (auto& v : qkv) v = (float)(0.3 * udist(rng));
+                    for (auto& v : a_in) v = (float)(0.2 * udist(rng));
+                    for (auto& v : b_in) v = (float)(0.2 * udist(rng));
+                    for (auto& v : z_in) v = (float)(0.5 * udist(rng));
+                    for (auto& v : conv_w) v = f32_to_bf16((float)(0.3 * udist(rng)));
+                    for (auto& v : A_log) v = f32_to_bf16((float)(-1.0 + 0.3 * udist(rng)));
+                    for (auto& v : dt_bias) v = f32_to_bf16((float)(0.1 * udist(rng)));
+                    for (auto& v : norm_w) v = f32_to_bf16((float)(0.8 + 0.2 * udist(rng)));
+
+                    // Exact CPU reference for reverse GDN over valid_len=5
+                    auto map_pos = [&](int idx) { return (idx < (int)valid_len) ? ((int)valid_len - 1 - idx) : idx; };
+                    std::vector<double> c_out((size_t)T * 6144, 0.0), ref_rq((size_t)T * 2048, 0.0);
+                    for (uint32_t st = 0; st < T; ++st) {
+                        for (uint32_t ch = 0; ch < 6144; ++ch) {
+                            double acc = 0.0;
+                            for (int tap = 0; tap < 4; ++tap) {
+                                int src_st = (int)st - (3 - tap);
+                                if (src_st >= 0) acc += qkv[(size_t)map_pos(src_st) * 6144 + ch] * bf16_to_f32(conv_w[ch * 4 + tap]);
+                            }
+                            double sv = silu_d(acc);
+                            c_out[(size_t)st * 6144 + ch] = sv;
+                            if (ch < 2048) ref_rq[(size_t)map_pos((int)st) * 2048 + ch] = sv;
+                        }
+                    }
+                    std::vector<double> ref_y((size_t)T * 2048, 0.0);
+                    for (int h = 0; h < 16; ++h) {
+                        std::vector<double> S(128 * 128, 0.0);
+                        for (uint32_t st = 0; st < T; ++st) {
+                            int sp = map_pos((int)st);
+                            double q2 = 0.0, k2 = 0.0;
+                            for (int d = 0; d < 128; ++d) {
+                                double qv = c_out[(size_t)st * 6144 + h * 128 + d];
+                                double kv = c_out[(size_t)st * 6144 + 2048 + h * 128 + d];
+                                q2 += qv * qv; k2 += kv * kv;
+                            }
+                            double qs = 1.0 / std::sqrt(q2 + 1e-6) / std::sqrt(128.0);
+                            double ks = 1.0 / std::sqrt(k2 + 1e-6);
+                            double av = a_in[(size_t)sp * 16 + h] + bf16_to_f32(dt_bias[h]);
+                            double g = std::exp(-std::exp((double)bf16_to_f32(A_log[h])) * std::log1p(std::exp(av)));
+                            double beta = sig_d(b_in[(size_t)sp * 16 + h]);
+                            std::vector<double> yh(128, 0.0);
+                            for (int dv = 0; dv < 128; ++dv) {
+                                double km = 0.0;
+                                for (int dk = 0; dk < 128; ++dk) {
+                                    S[dv * 128 + dk] *= g;
+                                    km += S[dv * 128 + dk] * (c_out[(size_t)st * 6144 + 2048 + h * 128 + dk] * ks);
+                                }
+                                double delta = (c_out[(size_t)st * 6144 + 4096 + h * 128 + dv] - km) * beta;
+                                double o = 0.0;
+                                for (int dk = 0; dk < 128; ++dk) {
+                                    S[dv * 128 + dk] += delta * (c_out[(size_t)st * 6144 + 2048 + h * 128 + dk] * ks);
+                                    o += S[dv * 128 + dk] * (c_out[(size_t)st * 6144 + h * 128 + dk] * qs);
+                                }
+                                yh[dv] = o;
+                            }
+                            double y2 = 0.0;
+                            for (int d = 0; d < 128; ++d) y2 += yh[d] * yh[d];
+                            double irms = 1.0 / std::sqrt(y2 / 128.0 + eps);
+                            for (int d = 0; d < 128; ++d) {
+                                ref_y[(size_t)sp * 2048 + h * 128 + d] = yh[d] * irms * bf16_to_f32(norm_w[d]) * silu_d(z_in[(size_t)sp * 2048 + h * 128 + d]);
+                            }
+                        }
+                    }
+
+                    id<MTLBuffer> bqkv = to_buf(qkv.data(), qkv.size() * 4);
+                    id<MTLBuffer> ba = to_buf(a_in.data(), a_in.size() * 4);
+                    id<MTLBuffer> bb = to_buf(b_in.data(), b_in.size() * 4);
+                    id<MTLBuffer> bz = to_buf(z_in.data(), z_in.size() * 4);
+                    id<MTLBuffer> bcw = to_buf(conv_w.data(), conv_w.size() * 2);
+                    id<MTLBuffer> bal = to_buf(A_log.data(), A_log.size() * 2);
+                    id<MTLBuffer> bdt = to_buf(dt_bias.data(), dt_bias.size() * 2);
+                    id<MTLBuffer> bnw = to_buf(norm_w.data(), norm_w.size() * 2);
+                    id<MTLBuffer> bco = to_buf(nullptr, qkv.size() * 4);
+                    id<MTLBuffer> brq = to_buf(nullptr, z_in.size() * 4);
+                    id<MTLBuffer> bqn = to_buf(nullptr, z_in.size() * 4);
+                    id<MTLBuffer> bkn = to_buf(nullptr, z_in.size() * 4);
+                    id<MTLBuffer> bgb = to_buf(nullptr, (size_t)T * 32 * 4);
+                    id<MTLBuffer> byr = to_buf(nullptr, z_in.size() * 4);
+                    id<MTLBuffer> byh = to_buf(nullptr, z_in.size() * 2);
+                    id<MTLBuffer> bdm = to_buf(nullptr, 16);
+                    uint32_t z0 = 0, u1 = 1;
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:ace_pso("ace_gdn_conv_silu_seq")];
+                    [enc setBuffer:bqkv offset:0 atIndex:0]; [enc setBuffer:bdm offset:0 atIndex:1];
+                    [enc setBuffer:bcw offset:0 atIndex:2]; [enc setBuffer:bco offset:0 atIndex:3];
+                    [enc setBuffer:brq offset:0 atIndex:4]; [enc setBytes:&T length:4 atIndex:5];
+                    [enc setBytes:&valid_len length:4 atIndex:6]; [enc setBytes:&z0 length:4 atIndex:7];
+                    [enc setBytes:&u1 length:4 atIndex:8]; [enc setBytes:&u1 length:4 atIndex:9];
+                    [enc dispatchThreadgroups:MTLSizeMake(6144 / 256, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                    [enc setComputePipelineState:ace_pso("ace_gdn_prep_scan")];
+                    [enc setBuffer:bco offset:0 atIndex:0]; [enc setBuffer:ba offset:0 atIndex:1];
+                    [enc setBuffer:bb offset:0 atIndex:2]; [enc setBuffer:bal offset:0 atIndex:3];
+                    [enc setBuffer:bdt offset:0 atIndex:4]; [enc setBuffer:bqn offset:0 atIndex:5];
+                    [enc setBuffer:bkn offset:0 atIndex:6]; [enc setBuffer:bgb offset:0 atIndex:7];
+                    [enc setBytes:&valid_len length:4 atIndex:8]; [enc setBytes:&u1 length:4 atIndex:9];
+                    [enc dispatchThreadgroups:MTLSizeMake(16, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                    [enc setComputePipelineState:ace_pso("ace_gdn_scan_seq")];
+                    [enc setBuffer:bqn offset:0 atIndex:0]; [enc setBuffer:bkn offset:0 atIndex:1];
+                    [enc setBuffer:bco offset:0 atIndex:2]; [enc setBuffer:bgb offset:0 atIndex:3];
+                    [enc setBuffer:bdm offset:0 atIndex:4]; [enc setBuffer:byr offset:0 atIndex:5];
+                    [enc setBytes:&T length:4 atIndex:6]; [enc setBytes:&valid_len length:4 atIndex:7];
+                    [enc setBytes:&u1 length:4 atIndex:8]; [enc setBytes:&z0 length:4 atIndex:9];
+                    [enc setBytes:&u1 length:4 atIndex:10];
+                    [enc dispatchThreadgroups:MTLSizeMake(16, 4, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                    [enc setComputePipelineState:ace_pso("ace_gdn_norm_gate_seq")];
+                    [enc setBuffer:byr offset:0 atIndex:0]; [enc setBuffer:bz offset:0 atIndex:1];
+                    [enc setBuffer:bnw offset:0 atIndex:2]; [enc setBuffer:byh offset:0 atIndex:3];
+                    [enc setBytes:&eps length:4 atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(16, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+
+                    const __fp16* got_y = (const __fp16*)[byh contents];
+                    const float* got_rq = (const float*)[brq contents];
+                    double err_y = 0.0, err_rq = 0.0;
+                    for (size_t i = 0; i < ref_y.size(); ++i) err_y = std::max(err_y, std::fabs((double)(float)got_y[i] - ref_y[i]));
+                    for (size_t i = 0; i < ref_rq.size(); ++i) err_rq = std::max(err_rq, std::fabs((double)got_rq[i] - ref_rq[i]));
+                    bool ok = (err_y < 5e-3 && err_rq < 1e-5);
+                    printf("[%s] %-36s y_err=%.2e rq_err=%.2e\n", ok ? "PASS" : "FAIL",
+                           "ACE Bidir Reverse GDN + RefinerQ", err_y, err_rq);
+                    if (!ok) ++fails;
+                }
+
+                // Test A5: 16-Slot Audio Refiner SDPA (GDN H=16 D=128 + Attn H=8 D=256)
+                {
+                    const uint32_t total = 8, audio_start = 3, valid_audio = 4;
+                    const float rscale = 0.37f;
+                    bool all_ok = true;
+                    double worst = 0.0;
+                    for (uint32_t hd : {128u, 256u}) {
+                        uint32_t heads = 2048u / hd;
+                        std::vector<float> q((size_t)total * 2048), upd((size_t)total * 2048);
+                        std::vector<float> rk((size_t)heads * 16 * hd), rv((size_t)heads * 16 * hd);
+                        for (auto& v : q) v = (float)(0.4 * udist(rng));
+                        for (auto& v : upd) v = (float)(0.3 * udist(rng));
+                        for (auto& v : rk) v = (float)(0.4 * udist(rng));
+                        for (auto& v : rv) v = (float)(0.4 * udist(rng));
+                        std::vector<float> ref = upd;
+                        for (uint32_t a = 0; a < valid_audio; ++a) {
+                            uint32_t pos = audio_start + a;
+                            for (uint32_t h = 0; h < heads; ++h) {
+                                double sc[16], mx = -1e30, sm = 0.0;
+                                for (uint32_t s = 0; s < 16; ++s) {
+                                    double dp = 0.0;
+                                    for (uint32_t d = 0; d < hd; ++d) dp += (double)q[pos * 2048 + h * hd + d] * rk[(h * 16 + s) * hd + d];
+                                    sc[s] = dp / std::sqrt((double)hd);
+                                    mx = std::max(mx, sc[s]);
+                                }
+                                for (uint32_t s = 0; s < 16; ++s) { sc[s] = std::exp(sc[s] - mx); sm += sc[s]; }
+                                for (uint32_t d = 0; d < hd; ++d) {
+                                    double acc = 0.0;
+                                    for (uint32_t s = 0; s < 16; ++s) acc += (sc[s] / sm) * rv[(h * 16 + s) * hd + d];
+                                    ref[pos * 2048 + h * hd + d] += (float)(acc * rscale);
+                                }
+                            }
+                        }
+                        id<MTLBuffer> bq = to_buf(q.data(), q.size() * 4);
+                        id<MTLBuffer> bk = to_buf(rk.data(), rk.size() * 4);
+                        id<MTLBuffer> bv = to_buf(rv.data(), rv.size() * 4);
+                        id<MTLBuffer> bu = to_buf(upd.data(), upd.size() * 4);
+                        id<MTLCommandBuffer> cb = [queue commandBuffer];
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                        [enc setComputePipelineState:ace_pso("ace_dit_refiner")];
+                        [enc setBuffer:bq offset:0 atIndex:0]; [enc setBuffer:bk offset:0 atIndex:1];
+                        [enc setBuffer:bv offset:0 atIndex:2]; [enc setBuffer:bu offset:0 atIndex:3];
+                        [enc setBytes:&audio_start length:4 atIndex:4]; [enc setBytes:&hd length:4 atIndex:5];
+                        [enc setBytes:&rscale length:4 atIndex:6];
+                        [enc dispatchThreadgroups:MTLSizeMake(heads, valid_audio, 1) threadsPerThreadgroup:MTLSizeMake(hd, 1, 1)];
+                        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                        const float* got = (const float*)[bu contents];
+                        for (size_t i = 0; i < ref.size(); ++i) worst = std::max(worst, std::fabs((double)got[i] - ref[i]));
+                        if (worst > 1e-4) all_ok = false;
+                    }
+                    printf("[%s] %-36s max_err=%.2e\n", all_ok ? "PASS" : "FAIL",
+                           "ACE DiT 16-Slot Refiner (H=16 & H=8)", worst);
+                    if (!all_ok) ++fails;
+                }
+
+                // Test A6: Audio Decoder Phase-Decomposed Transposed Conv (stride (1,4), 3x8 kernel) vs Naive ConvTranspose2d
+                {
+                    struct Conv2dP {
+                        uint32_t T_in, F_in, C_in, C_out, N_total, KT, KF, pad_t, pad_f, st, sf, n_tp, n_fp, mode;
+                        uint32_t t_phases[4], f_phases[4];
+                    };
+                    const int T_in = 4, F_in = 6, C_in = 64, C_out = 64, KT = 3, KF = 8, st = 1, sf = 4;
+                    const int pad_t = (KT - st) / 2, pad_f = (KF - sf) / 2;
+                    const int T_out = T_in * st, F_out = F_in * sf;
+
+                    std::vector<__fp16> x_h((size_t)T_in * F_in * C_in), sc_h((size_t)T_in * F_in * C_out);
+                    std::vector<float> tw((size_t)C_out * KT * KF * C_in);
+                    for (auto& v : x_h) v = (__fp16)(0.3f * udist(rng));
+                    for (auto& v : sc_h) v = (__fp16)(0.2f * udist(rng));
+                    for (auto& v : tw) v = (float)(0.15 * udist(rng));
+
+                    // Naive PyTorch ConvTranspose2d reference + nearest-neighbor shortcut
+                    std::vector<double> ref((size_t)T_out * F_out * C_out, 0.0);
+                    for (int t = 0; t < T_in; ++t)
+                        for (int f = 0; f < F_in; ++f)
+                            for (int tp = 0; tp < st; ++tp)
+                                for (int fp = 0; fp < sf; ++fp)
+                                    for (int oc = 0; oc < C_out; ++oc)
+                                        ref[((size_t)(t * st + tp) * F_out + (f * sf + fp)) * C_out + oc] =
+                                            (double)(float)sc_h[((size_t)t * F_in + f) * C_out + oc];
+                    for (int t = 0; t < T_in; ++t) {
+                        for (int f = 0; f < F_in; ++f) {
+                            for (int kt = 0; kt < KT; ++kt) {
+                                int to = t * st + kt - pad_t;
+                                if (to < 0 || to >= T_out) continue;
+                                for (int kf = 0; kf < KF; ++kf) {
+                                    int fo = f * sf + kf - pad_f;
+                                    if (fo < 0 || fo >= F_out) continue;
+                                    for (int oc = 0; oc < C_out; ++oc) {
+                                        double acc = 0.0;
+                                        for (int ic = 0; ic < C_in; ++ic) {
+                                            acc += (double)(float)x_h[((size_t)t * F_in + f) * C_in + ic] *
+                                                   (double)tw[(((size_t)oc * KT + kt) * KF + kf) * C_in + ic];
+                                        }
+                                        ref[((size_t)to * F_out + fo) * C_out + oc] += acc;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Decompose into phase groups exactly like weights.mm
+                    struct AG { int low; std::vector<int> ph; std::vector<std::vector<int>> taps; };
+                    auto mk_ph = [](int K, int S) {
+                        int p = (K - S) / 2, c = K / S;
+                        std::map<std::pair<int,int>, AG> g;
+                        for (int ph = 0; ph < S; ++ph) {
+                            int sh = (ph + p) / S, fi = (ph + p) % S;
+                            auto& e = g[{c - 1 - sh, sh}];
+                            e.low = c - 1 - sh;
+                            e.ph.push_back(ph);
+                            std::vector<int> t(c);
+                            for (int i = 0; i < c; ++i) t[i] = S * (c - 1 - i) + fi;
+                            e.taps.push_back(t);
+                        }
+                        std::vector<AG> out;
+                        for (auto& kv : g) out.push_back(kv.second);
+                        return out;
+                    };
+                    auto tg = mk_ph(KT, st), fg = mk_ph(KF, sf);
+                    id<MTLBuffer> bx = to_buf(x_h.data(), x_h.size() * 2);
+                    id<MTLBuffer> bsc = to_buf(sc_h.data(), sc_h.size() * 2);
+                    id<MTLBuffer> by = to_buf(nullptr, ref.size() * 2);
+                    id<MTLBuffer> bdm = to_buf(nullptr, 256);
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:ace_pso("ace_dec_conv2d_amx")];
+                    std::vector<id<MTLBuffer>> keep_w;
+                    for (const auto& tgrp : tg) {
+                        for (const auto& fgrp : fg) {
+                            int ktp = (int)tgrp.taps[0].size(), kfp = (int)fgrp.taps[0].size();
+                            int ntp = (int)tgrp.ph.size(), nfp = (int)fgrp.ph.size();
+                            int N_tot = ntp * nfp * C_out, K_in = ktp * kfp * C_in;
+                            std::vector<__fp16> pw((size_t)N_tot * K_in);
+                            for (int ti = 0; ti < ntp; ++ti)
+                                for (int fi = 0; fi < nfp; ++fi)
+                                    for (int oc = 0; oc < C_out; ++oc) {
+                                        int row = (ti * nfp + fi) * C_out + oc;
+                                        for (int dt = 0; dt < ktp; ++dt)
+                                            for (int df = 0; df < kfp; ++df)
+                                                for (int ic = 0; ic < C_in; ++ic)
+                                                    pw[(size_t)row * K_in + (dt * kfp + df) * C_in + ic] =
+                                                        (__fp16)tw[(((size_t)oc * KT + tgrp.taps[ti][dt]) * KF + fgrp.taps[fi][df]) * C_in + ic];
+                                    }
+                            id<MTLBuffer> bw = to_buf(pw.data(), pw.size() * 2);
+                            keep_w.push_back(bw);
+                            Conv2dP cp{};
+                            cp.T_in = T_in; cp.F_in = F_in; cp.C_in = C_in; cp.C_out = C_out; cp.N_total = N_tot;
+                            cp.KT = ktp; cp.KF = kfp; cp.pad_t = tgrp.low; cp.pad_f = fgrp.low;
+                            cp.st = st; cp.sf = sf; cp.n_tp = ntp; cp.n_fp = nfp; cp.mode = 1;
+                            for (int k = 0; k < ntp; ++k) cp.t_phases[k] = tgrp.ph[k];
+                            for (int k = 0; k < nfp; ++k) cp.f_phases[k] = fgrp.ph[k];
+                            [enc setBuffer:bx offset:0 atIndex:0]; [enc setBuffer:bw offset:0 atIndex:1];
+                            [enc setBuffer:bdm offset:0 atIndex:2]; [enc setBuffer:bdm offset:0 atIndex:3];
+                            [enc setBuffer:bdm offset:0 atIndex:4]; [enc setBuffer:bsc offset:0 atIndex:5];
+                            [enc setBuffer:by offset:0 atIndex:6]; [enc setBytes:&cp length:sizeof(cp) atIndex:7];
+                            [enc dispatchThreadgroups:MTLSizeMake((N_tot + 31) / 32, (T_in * F_in + 31) / 32, 1)
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        }
+                    }
+                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    const __fp16* got = (const __fp16*)[by contents];
+                    double max_err = 0.0;
+                    for (size_t i = 0; i < ref.size(); ++i) max_err = std::max(max_err, std::fabs((double)(float)got[i] - ref[i]));
+                    bool ok = max_err < 2e-2;
+                    printf("[%s] %-36s max_err=%.2e\n", ok ? "PASS" : "FAIL",
+                           "ACE Decoder Phase-TConv2D (s=1x4)", max_err);
+                    if (!ok) ++fails;
+                }
             }
         }
     }
