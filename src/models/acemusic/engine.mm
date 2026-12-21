@@ -2075,7 +2075,13 @@ public:
             given["bpm"] = buf;
         }
         if (!trim_str(req.keyscale).empty()) given["keyscale"] = trim_str(req.keyscale);
-        if (!trim_str(req.timesignature).empty()) given["timesignature"] = trim_str(req.timesignature);
+        if (!trim_str(req.language).empty()) given["language"] = trim_str(req.language);
+        if (!trim_str(req.timesignature).empty()) {
+            std::string ts = trim_str(req.timesignature);
+            size_t slash = ts.find('/');
+            if (slash != std::string::npos) ts = trim_str(ts.substr(0, slash));
+            if (!ts.empty()) given["timesignature"] = ts;
+        }
         if (req.duration > 0.0) {
             double d = std::min(req.duration, 600.0);
             char buf[32];
@@ -2103,8 +2109,8 @@ public:
 
             std::mt19937_64 rng((uint64_t)(res.seed + (int64_t)attempt * 1000003LL));
 
-            // Allow up to 6 field-forcing restarts within an attempt
-            for (int force_iter = 0; force_iter < 6; ++force_iter) {
+            // Allow up to 8 field-forcing restarts within an attempt
+            for (int force_iter = 0; force_iter < 8; ++force_iter) {
                 std::vector<int32_t> p_ids = lm_tok_.encode(stage_prefix + plan_gen);
                 lm_prefill_ids(p_ids, depth, 0);
 

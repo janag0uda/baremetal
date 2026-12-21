@@ -11,7 +11,8 @@ enum class ModelArch {
     Qwen4Moe,       // qwen4_moe / qwen4_moe_text (Qwen4-35B-A3B: 40L, H=2048, E=256, top-8)
     Qwen38FlashNext,// qwen4_exp / qwen4_exp_text (Qwen3.8-Flash-Next: 48L, H=2560, E=512, top-10)
     NemoChonk,      // nemochonk / mistral_large5 (Mistral 5 Nano: 40B, H=3072, E=512, top-10, MXFP4+Q8)
-    AceMusic        // ace-music-v1-flash (ACE-Music-V1-Flash: Looped Qwen3.5 LM + Bidir DiT + Audio Decoder)
+    AceMusic,       // ace-music-v1-flash (ACE-Music-V1-Flash: Looped Qwen3.5 LM + Bidir DiT + Audio Decoder)
+    MuseGlimmer     // muse_glimmer / muse_glimmer_text (Muse-Glimmer-1.5-30B: 52L dense, H=6656, 32Q/2KV, DFlash2)
 };
 
 inline const char* arch_name(ModelArch a) {
@@ -20,6 +21,7 @@ inline const char* arch_name(ModelArch a) {
         case ModelArch::Qwen38FlashNext: return "qwen4_exp";
         case ModelArch::NemoChonk: return "nemochonk";
         case ModelArch::AceMusic: return "ace_music";
+        case ModelArch::MuseGlimmer: return "muse_glimmer";
         default: return "unknown";
     }
 }
@@ -30,6 +32,7 @@ inline const char* arch_label(ModelArch a) {
         case ModelArch::Qwen38FlashNext: return "Qwen3.8-Flash-Next";
         case ModelArch::NemoChonk: return "NemoChonk-Nano-95B-A7B";
         case ModelArch::AceMusic: return "ACE-Music-V1-Flash";
+        case ModelArch::MuseGlimmer: return "Muse-Glimmer-1.5-30B";
         default: return "Unknown";
     }
 }

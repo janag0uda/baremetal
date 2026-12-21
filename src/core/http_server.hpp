@@ -380,6 +380,49 @@ static inline bool parse_qwen_tool_call(const std::string& block, int call_idx, 
     return !out.name.empty();
 }
 
+// Parse Meta Muse-Glimmer <atem:function_calls><atem:invoke name="FN"><atem:parameter name="P">VAL</atem:parameter></atem:invoke></atem:function_calls>
+static inline bool parse_atem_tool_call(const std::string& block, int call_idx, ParsedToolCall& out,
+                                        const ToolSchemaMap* schemas = nullptr) {
+    out.id = "call_bm_" + std::to_string(call_idx);
+    size_t inv = block.find("<atem:invoke");
+    if (inv == std::string::npos) return false;
+    size_t np = block.find("name=\"", inv);
+    if (np == std::string::npos) return false;
+    size_t n_start = np + 6;
+    size_t n_end = block.find('"', n_start);
+    if (n_end == std::string::npos) return false;
+    out.name = trim_ws(block.substr(n_start, n_end - n_start));
+
+    std::string args = "{";
+    bool first = true;
+    size_t cur = n_end + 1;
+    while (true) {
+        size_t p_open = block.find("<atem:parameter", cur);
+        if (p_open == std::string::npos) break;
+        size_t pnp = block.find("name=\"", p_open);
+        if (pnp == std::string::npos) break;
+        size_t pn_s = pnp + 6;
+        size_t pn_e = block.find('"', pn_s);
+        if (pn_e == std::string::npos) break;
+        std::string pname = trim_ws(block.substr(pn_s, pn_e - pn_s));
+        size_t gt = block.find('>', pn_e);
+        if (gt == std::string::npos) break;
+        size_t v_start = gt + 1;
+        size_t p_end = block.find("</atem:parameter>", v_start);
+        if (p_end == std::string::npos) p_end = block.size();
+        std::string raw_val = block.substr(v_start, p_end - v_start);
+        std::string expected_type = lookup_param_type(schemas, out.name, pname);
+        std::string json_val = serialize_tool_param_value(raw_val, expected_type);
+        if (!first) args += ",";
+        first = false;
+        args += "\"" + json_escape(pname) + "\":" + json_val;
+        cur = (p_end < block.size()) ? (p_end + 17) : block.size();
+    }
+    args += "}";
+    out.arguments_json = args;
+    return !out.name.empty();
+}
+
 static inline bool send_all(int fd, const char* data, size_t len) {
     size_t sent = 0;
     while (sent < len) {
@@ -990,6 +1033,144 @@ class HttpServer {
         return prompt;
     }
 
+    // Faithful Meta Muse-Glimmer-1.5 chat_template.jinja renderer
+    static std::string build_muse_glimmer_chat_prompt(const JsonValue& req, const std::string& effort,
+                                                      size_t& out_sys_end_len, size_t& out_turn_end_len) {
+        out_sys_end_len = 0;
+        out_turn_end_len = 0;
+
+        auto mg_esc = [](std::string s) {
+            size_t p = 0;
+            while ((p = s.find("<|", p)) != std::string::npos) { s.replace(p, 2, "< |"); p += 3; }
+            return s;
+        };
+
+        bool has_tools = req.contains("tools") && req["tools"].is_arr() && !req["tools"].arr.empty();
+        std::vector<JsonValue> msgs;
+        if (req.contains("messages") && req["messages"].is_arr()) {
+            msgs = req["messages"].arr;
+        } else if (req.contains("prompt") && req["prompt"].is_str()) {
+            JsonValue um; um.type = JsonValue::Object;
+            JsonValue r; r.type = JsonValue::String; r.s = "user";
+            JsonValue c; c.type = JsonValue::String; c.s = req["prompt"].as_str();
+            um.obj["role"] = r; um.obj["content"] = c;
+            msgs.push_back(um);
+        }
+
+        std::string instructions;
+        size_t start_idx = 0;
+        if (!msgs.empty() && msgs[0].contains("role") && msgs[0]["role"].is_str() &&
+            (msgs[0]["role"].as_str() == "system" || msgs[0]["role"].as_str() == "developer")) {
+            instructions = mg_esc(extract_content(msgs[0]));
+            start_idx = 1;
+        }
+
+        int rs_val = (effort == "xhigh" || effort == "max") ? 512
+                   : (effort == "high" ? 256
+                   : (effort == "medium" ? 32 : 8));
+
+        std::string sys = "You are an open source large language model trained by Meta Superintelligence Labs\n\n"
+                          "Knowledge cutoff: 2026-02-28.";
+        if (!instructions.empty()) sys += "\n\n" + instructions;
+
+        std::string first_fn;
+        if (has_tools) {
+            sys += "\n\nIn this environment you have access to a set of tools you can use to answer the user's question.\n\n"
+                   "You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n"
+                   "<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n"
+                   "<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n"
+                   "</atem:invoke>\n</atem:function_calls>\n\n"
+                   "String and scalar parameters should be specified as is, while lists and objects should use JSON format. "
+                   "Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n"
+                   "Here are the functions available in JSONSchema format:\n"
+                   "// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas";
+            for (const auto& raw_t : req["tools"].arr) {
+                const JsonValue& fn = (raw_t.contains("function") && raw_t["function"].is_obj()) ? raw_t["function"] : raw_t;
+                std::string fname = (fn.contains("name") && fn["name"].is_str()) ? fn["name"].as_str() : "";
+                if (first_fn.empty() && !fname.empty()) first_fn = fname;
+                std::string fdesc = (fn.contains("description") && fn["description"].is_str()) ? fn["description"].as_str() : "";
+                std::string fparams = (fn.contains("parameters") && fn["parameters"].is_obj())
+                    ? json_dump(fn["parameters"])
+                    : "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}";
+                sys += "\n{\"name\": \"" + json_escape(fname) + "\", \"description\": \"" + json_escape(fdesc) +
+                       "\", \"parameters\": " + mg_esc(fparams) + "}";
+            }
+            sys += "\n\nTool Use Constraints:\n"
+                   "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.";
+        }
+
+        sys += "\n\nReasoning strength: " + std::to_string(rs_val) + ".";
+        sys += "\n\nUse the appropriate recipient for each message:\n\n"
+               "- \"self\": private reasoning and tool planning.\n"
+               "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n";
+        if (has_tools) {
+            sys += "- \"tool\" or \"[tool name]\": the name of the tool to call.\n";
+        }
+        sys += "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n"
+               "# Valid recipients: \"self\", \"commentary\"";
+        if (has_tools && !first_fn.empty()) sys += ", \"[func_name] (e.g., " + first_fn + ")\"";
+        sys += ", \"user\".";
+
+        std::string prompt = "<|begin_of_text|><|start|>system<|message|>" + sys + "<|eot|>";
+        out_sys_end_len = prompt.size();
+
+        for (size_t i = start_idx; i < msgs.size(); ++i) {
+            const auto& m = msgs[i];
+            std::string role = (m.contains("role") && m["role"].is_str()) ? m["role"].as_str() : "user";
+            if (role == "system" || role == "developer") {
+                prompt += "<|start|>" + role + "<|message|>" + mg_esc(extract_content(m)) + "<|eot|>";
+            } else if (role == "user") {
+                prompt += "<|start|>user<|message|>" + mg_esc(extract_content(m)) + "<|eot|>";
+            } else if (role == "tool") {
+                std::string tname = (m.contains("name") && m["name"].is_str()) ? m["name"].as_str() : "tool";
+                prompt += "<|start|>tool " + tname + "<|message|><tool_output name=\"" + tname + "\">\n" +
+                          mg_esc(extract_content(m)) + "\n</tool_output><|eot|>";
+            } else if (role == "assistant") {
+                std::string rc;
+                if (m.contains("reasoning_content") && m["reasoning_content"].is_str()) rc = m["reasoning_content"].as_str();
+                else if (m.contains("reasoning") && m["reasoning"].is_str()) rc = m["reasoning"].as_str();
+                if (!rc.empty()) {
+                    prompt += "<|start|>assistant to=self<|message|>" + mg_esc(rc) + "<|eom|>";
+                }
+                std::string body = mg_esc(extract_content(m));
+                if (m.contains("tool_calls") && m["tool_calls"].is_arr() && !m["tool_calls"].arr.empty()) {
+                    if (!body.empty()) {
+                        prompt += "<|start|>assistant to=commentary<|message|>" + body + "<|eom|>";
+                    }
+                    const auto& tcs = m["tool_calls"].arr;
+                    for (size_t ti = 0; ti < tcs.size(); ++ti) {
+                        const JsonValue& fn = (tcs[ti].contains("function") && tcs[ti]["function"].is_obj()) ? tcs[ti]["function"] : tcs[ti];
+                        std::string fname = (fn.contains("name") && fn["name"].is_str()) ? fn["name"].as_str() : "";
+                        prompt += "<|start|>assistant to=" + fname + "<|message|><atem:function_calls>\n<atem:invoke name=\"" + fname + "\">\n";
+                        if (fn.contains("arguments")) {
+                            JsonValue aobj;
+                            if (fn["arguments"].is_str()) { try { aobj = JsonParser::parse(fn["arguments"].as_str()); } catch (...) {} }
+                            else if (fn["arguments"].is_obj()) aobj = fn["arguments"];
+                            if (aobj.is_obj()) {
+                                for (const auto& kv : aobj.obj) {
+                                    std::string aval = kv.second.is_str() ? kv.second.as_str() : json_dump(kv.second);
+                                    prompt += "<atem:parameter name=\"" + kv.first + "\">" + mg_esc(aval) + "</atem:parameter>\n";
+                                }
+                            }
+                        }
+                        prompt += "</atem:invoke>\n</atem:function_calls>";
+                        prompt += (ti + 1 < tcs.size()) ? "<|eom|>" : "<|eot|>";
+                    }
+                } else {
+                    prompt += "<|start|>assistant to=user<|message|>" + body + "<|eot|>";
+                }
+            }
+        }
+        out_turn_end_len = prompt.size();
+        prompt += "<|start|>assistant";
+        // Only force the user recipient when thinking is off AND no tools are offered
+        // (forcing to=user would make tool calls impossible).
+        if (effort == "off" && !has_tools) {
+            prompt += " to=user<|message|>";
+        }
+        return prompt;
+    }
+
     // Faithful Qwen4-35B-A3B chat_template.jinja renderer
     static std::string build_qwen4_chat_prompt(const JsonValue& req, const std::string& effort,
                                                size_t& out_sys_end_len, size_t& out_turn_end_len,
@@ -1299,6 +1480,8 @@ class HttpServer {
             full_prompt = build_qwen4_chat_prompt(req, effort, sys_end_len, turn_end_len, images);
         } else if (arch_ == ModelArch::NemoChonk) {
             full_prompt = build_nemochonk_chat_prompt(req, effort, sys_end_len, turn_end_len);
+        } else if (arch_ == ModelArch::MuseGlimmer) {
+            full_prompt = build_muse_glimmer_chat_prompt(req, effort, sys_end_len, turn_end_len);
         } else {
             full_prompt = build_flash_next_chat_prompt(req, enable_thinking, effort, sys_end_len, turn_end_len);
         }
@@ -1357,9 +1540,12 @@ class HttpServer {
         double ttft_ms = std::chrono::duration<double, std::milli>(tp1 - req_t0).count();
         size_t effective_prompt_tokens = (pf.expanded_prompt_tokens > 0) ? (size_t)pf.expanded_prompt_tokens : ids.size();
 
-        enum ParseState { IN_THINK, AFTER_THINK_WS, IN_CONTENT, IN_TOOL_CALL };
+        enum ParseState { IN_THINK, AFTER_THINK_WS, IN_CONTENT, IN_TOOL_CALL, MG_HEADER };
         bool is_mistral = (arch_ == ModelArch::NemoChonk);
-        ParseState pstate = (!is_mistral && enable_thinking) ? IN_THINK : IN_CONTENT;
+        bool is_mg = (arch_ == ModelArch::MuseGlimmer);
+        bool mg_forced_user = is_mg && !enable_thinking && !has_tools;
+        ParseState pstate = is_mg ? (mg_forced_user ? IN_CONTENT : MG_HEADER)
+                                  : ((!is_mistral && enable_thinking) ? IN_THINK : IN_CONTENT);
         std::string utf8_pending;
         std::string parse_buf;
         std::string tool_buf;
@@ -1408,6 +1594,116 @@ class HttpServer {
 
         auto feed_text = [&](const std::string& piece, bool flush_all) -> bool {
             parse_buf += piece;
+
+            // Dedicated Muse-Glimmer channel/recipient streaming parser:
+            //   to=self<|message|>...<|eom|> -> reasoning_content
+            //   to=user<|message|>...<|eot|> / to=commentary<|message|>...<|eom|> -> content
+            //   <atem:function_calls>...</atem:function_calls> -> tool_calls
+            if (is_mg) {
+                const std::string MSG_TAG = "<|message|>";
+                const std::string EOM_TAG = "<|eom|>";
+                const std::string ATEM_START = "<atem:function_calls>";
+                const std::string ATEM_END = "</atem:function_calls>";
+
+                while (!parse_buf.empty()) {
+                    if (pstate == MG_HEADER) {
+                        size_t mp = parse_buf.find(MSG_TAG);
+                        if (mp != std::string::npos) {
+                            std::string hdr = parse_buf.substr(0, mp);
+                            parse_buf.erase(0, mp + MSG_TAG.size());
+                            if (hdr.find("to=self") != std::string::npos) {
+                                pstate = IN_THINK;
+                            } else if (hdr.find("to=user") != std::string::npos || hdr.find("to=commentary") != std::string::npos) {
+                                pstate = IN_CONTENT;
+                            } else if (has_tools && hdr.find("to=") != std::string::npos) {
+                                pstate = IN_CONTENT; // will catch <atem:function_calls> immediately
+                            } else {
+                                pstate = IN_CONTENT;
+                            }
+                            continue;
+                        }
+                        if (flush_all) {
+                            // Never saw <|message|>; emit raw as content
+                            if (!send_delta_field("content", parse_buf)) return false;
+                            parse_buf.clear();
+                        }
+                        break;
+                    } else if (pstate == IN_THINK) {
+                        size_t ep = parse_buf.find(EOM_TAG);
+                        if (ep != std::string::npos) {
+                            if (!send_delta_field("reasoning_content", parse_buf.substr(0, ep))) return false;
+                            parse_buf.erase(0, ep + EOM_TAG.size());
+                            pstate = MG_HEADER;
+                            continue;
+                        }
+                        if (flush_all) {
+                            if (!send_delta_field("reasoning_content", parse_buf)) return false;
+                            parse_buf.clear();
+                            break;
+                        }
+                        size_t hold = partial_tag_suffix(parse_buf, EOM_TAG);
+                        if (parse_buf.size() > hold) {
+                            if (!send_delta_field("reasoning_content", parse_buf.substr(0, parse_buf.size() - hold))) return false;
+                            parse_buf.erase(0, parse_buf.size() - hold);
+                        }
+                        break;
+                    } else if (pstate == IN_CONTENT) {
+                        size_t ep = parse_buf.find(EOM_TAG);
+                        size_t ap = has_tools ? parse_buf.find(ATEM_START) : std::string::npos;
+                        if (ap != std::string::npos && (ep == std::string::npos || ap < ep)) {
+                            if (!send_delta_field("content", parse_buf.substr(0, ap))) return false;
+                            parse_buf.erase(0, ap + ATEM_START.size());
+                            tool_buf.clear();
+                            pstate = IN_TOOL_CALL;
+                            continue;
+                        }
+                        if (ep != std::string::npos) {
+                            if (!send_delta_field("content", parse_buf.substr(0, ep))) return false;
+                            parse_buf.erase(0, ep + EOM_TAG.size());
+                            pstate = MG_HEADER;
+                            continue;
+                        }
+                        if (flush_all) {
+                            if (!send_delta_field("content", parse_buf)) return false;
+                            parse_buf.clear();
+                            break;
+                        }
+                        size_t hold = partial_tag_suffix(parse_buf, EOM_TAG);
+                        if (has_tools) hold = std::max(hold, partial_tag_suffix(parse_buf, ATEM_START));
+                        if (parse_buf.size() > hold) {
+                            if (!send_delta_field("content", parse_buf.substr(0, parse_buf.size() - hold))) return false;
+                            parse_buf.erase(0, parse_buf.size() - hold);
+                        }
+                        break;
+                    } else if (pstate == IN_TOOL_CALL) {
+                        tool_buf += parse_buf;
+                        parse_buf.clear();
+                        size_t end_pos = tool_buf.find(ATEM_END);
+                        if (end_pos != std::string::npos) {
+                            std::string block = tool_buf.substr(0, end_pos);
+                            std::string rest = tool_buf.substr(end_pos + ATEM_END.size());
+                            tool_buf.clear();
+                            ParsedToolCall tc;
+                            if (parse_atem_tool_call(block, (int)parsed_tools.size(), tc, &tool_schemas)) {
+                                if (!emit_tool_call(tc, (int)parsed_tools.size())) return false;
+                            }
+                            parse_buf = rest;
+                            pstate = IN_CONTENT;
+                            continue;
+                        }
+                        if (flush_all && !tool_buf.empty()) {
+                            ParsedToolCall tc;
+                            if (parse_atem_tool_call(tool_buf, (int)parsed_tools.size(), tc, &tool_schemas)) {
+                                if (!emit_tool_call(tc, (int)parsed_tools.size())) return false;
+                            }
+                            tool_buf.clear();
+                        }
+                        break;
+                    }
+                }
+                return true;
+            }
+
             const std::string START_THINK = is_mistral ? "[THINK]"      : "<think>";
             const std::string END_THINK   = is_mistral ? "[/THINK]"     : "</think>";
             const std::string START_TC    = is_mistral ? "[TOOL_CALLS]" : "<tool_call>";

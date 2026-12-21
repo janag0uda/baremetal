@@ -315,6 +315,52 @@ static void test_tokenizer_paths_and_parity() {
         check(rt_ok, "Tekken v15 exact roundtrip on code/paths/punctuation");
         break;
     }
+
+    // Muse-Glimmer-1.5 ATEM tool-call parser & o200k-style tokenizer tests
+    {
+        ToolSchemaMap schemas;
+        schemas["write_file"]["path"] = "string";
+        schemas["write_file"]["content"] = "string";
+        schemas["write_file"]["overwrite"] = "boolean";
+        schemas["write_file"]["line_count"] = "integer";
+        std::string atem_block =
+            "\n<atem:invoke name=\"write_file\">\n"
+            "<atem:parameter name=\"path\">/Users/admin/test.md</atem:parameter>\n"
+            "<atem:parameter name=\"content\">---\ntitle: 123\n---\n</atem:parameter>\n"
+            "<atem:parameter name=\"overwrite\">true</atem:parameter>\n"
+            "<atem:parameter name=\"line_count\">42</atem:parameter>\n"
+            "</atem:invoke>\n";
+        ParsedToolCall tc;
+        bool parsed = parse_atem_tool_call(atem_block, 0, tc, &schemas);
+        JsonValue args;
+        bool valid_json = false;
+        if (parsed) {
+            try { args = JsonParser::parse_strict(tc.arguments_json); valid_json = args.is_obj(); } catch (...) {}
+        }
+        check(parsed && valid_json && tc.name == "write_file" &&
+              args["path"].as_str() == "/Users/admin/test.md" &&
+              args["content"].as_str() == "---\ntitle: 123\n---\n" &&
+              args["overwrite"].type == JsonValue::Bool && args["overwrite"].b == true &&
+              args["line_count"].as_int() == 42,
+              "Muse-Glimmer <atem:function_calls> XML parser + schema coercion");
+
+        std::string mg_dir = home + "/.mlx-serve/models/merge-pt/Muse-Glimmer-1.5-30B-oQ8e";
+        if (access((mg_dir + "/tokenizer.json").c_str(), R_OK) == 0) {
+            QwenTokenizer tok;
+            bool loaded = tok.load(mg_dir);
+            check(loaded && tok.bos_id == 200000 && tok.eos_id == 200001 && tok.im_end_id == 200008,
+                  "Muse-Glimmer tokenizer loads (BOS=200000, EOS=200001, EOT=200008)");
+            std::string mg_prompt = "<|begin_of_text|><|start|>user<|message|>Compute 123456 + 789.<|eot|><|start|>assistant to=user<|message|>";
+            auto ids = tok.encode(mg_prompt);
+            check(ids.size() > 6 && ids[0] == 200000 && ids[1] == 200022 && tok.decode(ids) == mg_prompt,
+                  "Muse-Glimmer tokenizer exact control tokens & roundtrip");
+            bool rt_ok = true;
+            for (const auto& s : samples) {
+                if (tok.decode(tok.encode(s)) != s) rt_ok = false;
+            }
+            check(rt_ok, "Muse-Glimmer tokenizer exact roundtrip on code/paths/punctuation");
+        }
+    }
 }
 
 int main() {

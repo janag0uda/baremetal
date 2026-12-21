@@ -16,7 +16,9 @@ SRCS := src/main.mm \
         src/models/nemochonk/weights.mm \
         src/models/nemochonk/engine.mm \
         src/models/acemusic/weights.mm \
-        src/models/acemusic/engine.mm
+        src/models/acemusic/engine.mm \
+        src/models/muse_glimmer/weights.mm \
+        src/models/muse_glimmer/engine.mm
 
 HDRS := src/core/types.hpp \
         src/core/json.hpp \
@@ -36,14 +38,16 @@ HDRS := src/core/types.hpp \
         src/models/nemochonk/engine.hpp \
         src/models/acemusic/dsp.hpp \
         src/models/acemusic/weights.hpp \
-        src/models/acemusic/engine.hpp
+        src/models/acemusic/engine.hpp \
+        src/models/muse_glimmer/weights.hpp \
+        src/models/muse_glimmer/engine.hpp
 
 all: $(TARGET)
 
 $(TARGET): $(SRCS) $(HDRS)
 	$(OBJCXX) $(CXXFLAGS) $(SRCS) -o $(TARGET) $(LDFLAGS)
 
-$(TEST_BIN): src/tests/test_kernels.mm src/models/qwen4/kernels.metal src/models/qwen4/kernels_batch.metal src/models/qwen4/kernels_verify.metal src/models/qwen4/dflash2.metal src/models/nemochonk/kernels.metal src/models/acemusic/kernels.metal src/models/acemusic/dsp.hpp
+$(TEST_BIN): src/tests/test_kernels.mm src/models/qwen4/kernels.metal src/models/qwen4/kernels_batch.metal src/models/qwen4/kernels_verify.metal src/models/qwen4/dflash2.metal src/models/nemochonk/kernels.metal src/models/acemusic/kernels.metal src/models/acemusic/dsp.hpp src/models/muse_glimmer/kernels.metal
 	$(OBJCXX) $(CXXFLAGS) src/tests/test_kernels.mm -o $(TEST_BIN) $(LDFLAGS)
 
 $(TOOL_TEST_BIN): src/tests/test_tool_parser.mm src/core/json.hpp src/core/tokenizer.hpp src/core/http_server.hpp

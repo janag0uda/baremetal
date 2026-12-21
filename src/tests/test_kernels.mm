@@ -1849,6 +1849,444 @@ int main() {
         }
     }
 
+    // =========================================================================
+    // Muse-Glimmer-1.5-30B Metal 3.0 Parity Tests
+    // =========================================================================
+    printf("\n=== Muse-Glimmer-1.5-30B Metal 3.0 Parity Tests ===\n");
+    {
+        std::string mg_src;
+        {
+            std::ifstream mf("src/models/muse_glimmer/kernels.metal");
+            if (mf) mg_src.assign((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
+        }
+        if (mg_src.empty()) {
+            printf("[FAIL] Could not load src/models/muse_glimmer/kernels.metal\n");
+            ++fails;
+        } else {
+            NSError* err = nil;
+            MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+            opts.mathMode = MTLMathModeFast;
+            id<MTLLibrary> mg_lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:mg_src.c_str()]
+                                                      options:opts error:&err];
+            if (!mg_lib) {
+                printf("[FAIL] Muse-Glimmer Metal compile error: %s\n", [[err localizedDescription] UTF8String]);
+                ++fails;
+            } else {
+                auto mg_pso = [&](const char* name) -> id<MTLComputePipelineState> {
+                    id<MTLFunction> fn = [mg_lib newFunctionWithName:[NSString stringWithUTF8String:name]];
+                    NSError* pe = nil;
+                    return fn ? [dev newComputePipelineStateWithFunction:fn error:&pe] : nil;
+                };
+                auto to_buf = [&](const void* p, size_t n) -> id<MTLBuffer> {
+                    id<MTLBuffer> b = [dev newBufferWithLength:std::max<size_t>(n, 256) options:MTLResourceStorageModeShared];
+                    if (p && n) std::memcpy([b contents], p, n);
+                    return b;
+                };
+                auto f32_to_bf16 = [](float f) -> uint16_t {
+                    uint32_t u; std::memcpy(&u, &f, 4);
+                    u += 0x7FFFu + ((u >> 16) & 1u);
+                    return (uint16_t)(u >> 16);
+                };
+                auto bf16_to_f32 = [](uint16_t b) -> float {
+                    uint32_t u = (uint32_t)b << 16; float f; std::memcpy(&f, &u, 4); return f;
+                };
+                std::mt19937 rng(20261219);
+                std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+
+                // 1. mg_qgemm_q8_amx16 (M=16, N=128, K=512)
+                {
+                    const uint32_t M = 16, N = 128, K = 512, NG = K / 64, KU = K / 4;
+                    std::vector<__fp16> x_h((size_t)M * K);
+                    for (auto& v : x_h) v = (__fp16)(ud(rng) * 0.5f);
+                    std::vector<uint32_t> W((size_t)N * KU);
+                    std::vector<uint16_t> S((size_t)N * NG), B((size_t)N * NG);
+                    for (uint32_t r = 0; r < N; ++r) {
+                        for (uint32_t g = 0; g < NG; ++g) {
+                            S[r * NG + g] = f32_to_bf16(0.004f + 0.002f * std::fabs(ud(rng)));
+                            B[r * NG + g] = f32_to_bf16(-0.5f * ud(rng));
+                        }
+                        for (uint32_t u = 0; u < KU; ++u) W[r * KU + u] = rng();
+                    }
+                    std::vector<double> ref((size_t)M * N, 0.0);
+                    for (uint32_t m = 0; m < M; ++m)
+                        for (uint32_t r = 0; r < N; ++r) {
+                            double acc = 0.0;
+                            for (uint32_t k = 0; k < K; ++k) {
+                                uint32_t q = (W[r * KU + (k >> 2)] >> ((k & 3) * 8)) & 0xFFu;
+                                double wv = (double)q * bf16_to_f32(S[r * NG + (k >> 6)]) + bf16_to_f32(B[r * NG + (k >> 6)]);
+                                acc += wv * (double)(float)x_h[m * K + k];
+                            }
+                            ref[m * N + r] = acc;
+                        }
+                    id<MTLBuffer> bx = to_buf(x_h.data(), x_h.size() * 2);
+                    id<MTLBuffer> bw = to_buf(W.data(), W.size() * 4);
+                    id<MTLBuffer> bs = to_buf(S.data(), S.size() * 2);
+                    id<MTLBuffer> bb = to_buf(B.data(), B.size() * 2);
+                    id<MTLBuffer> bo = to_buf(nullptr, M * N * 4);
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:mg_pso("mg_qgemm_q8_amx16")];
+                    [enc setBuffer:bx offset:0 atIndex:0]; [enc setBuffer:bw offset:0 atIndex:1];
+                    [enc setBuffer:bs offset:0 atIndex:2]; [enc setBuffer:bb offset:0 atIndex:3];
+                    [enc setBuffer:bo offset:0 atIndex:4];
+                    [enc setBytes:&N length:4 atIndex:5]; [enc setBytes:&K length:4 atIndex:6]; [enc setBytes:&M length:4 atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake((N + 7) / 8, (M + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    const float* got = (const float*)[bo contents];
+                    double max_err = 0.0;
+                    for (size_t i = 0; i < ref.size(); ++i) max_err = std::max(max_err, std::fabs((double)got[i] - ref[i]));
+                    bool ok = max_err < 3e-3;
+                    printf("[%s] %-36s max_err=%.2e\n", ok ? "PASS" : "FAIL", "MuseGlimmer Q8 AMX16 (M=16, 128x512)", max_err);
+                    if (!ok) ++fails;
+                }
+
+                // 2. mg_post_norm_res_next_norm (fused sandwich centered RMSNorms)
+                {
+                    const uint32_t M = 4, H = 512, do_next = 1;
+                    const float post_eps = 1e-8f, next_eps = 1e-5f, off = 1.0f;
+                    std::vector<float> x(M * H), sub(M * H);
+                    std::vector<uint16_t> pw(H), nw(H);
+                    for (auto& v : x) v = ud(rng);
+                    for (auto& v : sub) v = ud(rng) * 0.5f;
+                    for (uint32_t i = 0; i < H; ++i) { pw[i] = f32_to_bf16(ud(rng) * 0.3f); nw[i] = f32_to_bf16(ud(rng) * 0.3f); }
+                    std::vector<double> ref_x(M * H), ref_nh(M * H);
+                    for (uint32_t m = 0; m < M; ++m) {
+                        double ss1 = 0.0;
+                        for (uint32_t i = 0; i < H; ++i) ss1 += (double)sub[m * H + i] * sub[m * H + i];
+                        double inv1 = 1.0 / std::sqrt(ss1 / H + post_eps);
+                        double ss2 = 0.0;
+                        for (uint32_t i = 0; i < H; ++i) {
+                            double nx = (double)x[m * H + i] + (double)sub[m * H + i] * inv1 * (1.0 + bf16_to_f32(pw[i]));
+                            ref_x[m * H + i] = nx;
+                            ss2 += nx * nx;
+                        }
+                        double inv2 = 1.0 / std::sqrt(ss2 / H + next_eps);
+                        for (uint32_t i = 0; i < H; ++i) {
+                            ref_nh[m * H + i] = ref_x[m * H + i] * inv2 * (1.0 + bf16_to_f32(nw[i]));
+                        }
+                    }
+                    id<MTLBuffer> bx = to_buf(x.data(), x.size() * 4);
+                    id<MTLBuffer> bsub = to_buf(sub.data(), sub.size() * 4);
+                    id<MTLBuffer> bpw = to_buf(pw.data(), pw.size() * 2);
+                    id<MTLBuffer> bnw = to_buf(nw.data(), nw.size() * 2);
+                    id<MTLBuffer> bnh = to_buf(nullptr, M * H * 2);
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:mg_pso("mg_post_norm_res_next_norm")];
+                    [enc setBuffer:bx offset:0 atIndex:0]; [enc setBuffer:bsub offset:0 atIndex:1];
+                    [enc setBuffer:bpw offset:0 atIndex:2]; [enc setBuffer:bnw offset:0 atIndex:3];
+                    [enc setBuffer:bnh offset:0 atIndex:4]; [enc setBytes:&H length:4 atIndex:5];
+                    [enc setBytes:&post_eps length:4 atIndex:6]; [enc setBytes:&off length:4 atIndex:7];
+                    [enc setBytes:&next_eps length:4 atIndex:8]; [enc setBytes:&off length:4 atIndex:9];
+                    [enc setBytes:&do_next length:4 atIndex:10];
+                    [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    const float* gx = (const float*)[bx contents];
+                    const __fp16* gnh = (const __fp16*)[bnh contents];
+                    double err_x = 0.0, err_nh = 0.0;
+                    for (size_t i = 0; i < ref_x.size(); ++i) {
+                        err_x = std::max(err_x, std::fabs((double)gx[i] - ref_x[i]));
+                        err_nh = std::max(err_nh, std::fabs((double)(float)gnh[i] - ref_nh[i]));
+                    }
+                    bool ok = (err_x < 1e-5) && (err_nh < 2e-3);
+                    printf("[%s] %-36s x_err=%.2e nh_err=%.2e\n", ok ? "PASS" : "FAIL", "MuseGlimmer Fused Sandwich RMSNorm", err_x, err_nh);
+                    if (!ok) ++fails;
+                }
+
+                // 3. mg_qk_norm_rope_store + mg_gqa_attn_gated (weightless QK-norm, qk_scale=3.87, RoPE, sigmoid gate)
+                {
+                    const uint32_t M = 4, n_q = 4, n_kv = 2, HD = 128, pos0 = 0, cap = 64, use_ring = 1, win = 64;
+                    const float theta = 500000.0f, eps = 1e-5f, qk_sc = 3.87f;
+                    std::vector<float> q_raw(M * n_q * HD), k_raw(M * n_kv * HD), v_raw(M * n_kv * HD), g_raw(M * n_q * HD);
+                    for (auto& v : q_raw) v = ud(rng);
+                    for (auto& v : k_raw) v = ud(rng);
+                    for (auto& v : v_raw) v = ud(rng);
+                    for (auto& v : g_raw) v = ud(rng);
+
+                    // CPU reference
+                    std::vector<double> q_rot(M * n_q * HD), k_rot(M * n_kv * HD);
+                    auto norm_rope = [&](const float* in, double* out, uint32_t nh, double mult) {
+                        for (uint32_t m = 0; m < M; ++m)
+                            for (uint32_t h = 0; h < nh; ++h) {
+                                const float* s = in + (m * nh + h) * HD;
+                                double ss = 0.0;
+                                for (uint32_t d = 0; d < HD; ++d) ss += (double)s[d] * s[d];
+                                double inv = mult / std::sqrt(ss / HD + eps);
+                                double tmp[128];
+                                for (uint32_t d = 0; d < HD; ++d) tmp[d] = (double)s[d] * inv;
+                                double* dst = out + (m * nh + h) * HD;
+                                for (uint32_t d = 0; d < 64; ++d) {
+                                    double ang = (double)(pos0 + m) / std::pow((double)theta, (double)(2 * d) / 128.0);
+                                    dst[d]      = tmp[d] * std::cos(ang) - tmp[d + 64] * std::sin(ang);
+                                    dst[d + 64] = tmp[d + 64] * std::cos(ang) + tmp[d] * std::sin(ang);
+                                }
+                            }
+                    };
+                    norm_rope(q_raw.data(), q_rot.data(), n_q, qk_sc);
+                    norm_rope(k_raw.data(), k_rot.data(), n_kv, 1.0);
+                    std::vector<double> ref_out(M * n_q * HD, 0.0);
+                    for (uint32_t m = 0; m < M; ++m)
+                        for (uint32_t h = 0; h < n_q; ++h) {
+                            uint32_t kvh = h / (n_q / n_kv);
+                            double scores[4], mx = -1e30;
+                            for (uint32_t kp = 0; kp <= m; ++kp) {
+                                double dot = 0.0;
+                                for (uint32_t d = 0; d < HD; ++d)
+                                    dot += q_rot[(m * n_q + h) * HD + d] * k_rot[(kp * n_kv + kvh) * HD + d];
+                                scores[kp] = dot / std::sqrt(128.0);
+                                if (scores[kp] > mx) mx = scores[kp];
+                            }
+                            double l = 0.0;
+                            for (uint32_t kp = 0; kp <= m; ++kp) { scores[kp] = std::exp(scores[kp] - mx); l += scores[kp]; }
+                            for (uint32_t d = 0; d < HD; ++d) {
+                                double o = 0.0;
+                                for (uint32_t kp = 0; kp <= m; ++kp) o += (scores[kp] / l) * v_raw[(kp * n_kv + kvh) * HD + d];
+                                double sig = 1.0 / (1.0 + std::exp(-(double)g_raw[(m * n_q + h) * HD + d]));
+                                ref_out[(m * n_q + h) * HD + d] = o * sig;
+                            }
+                        }
+
+                    id<MTLBuffer> bq = to_buf(q_raw.data(), q_raw.size() * 4);
+                    id<MTLBuffer> bk = to_buf(k_raw.data(), k_raw.size() * 4);
+                    id<MTLBuffer> bv = to_buf(v_raw.data(), v_raw.size() * 4);
+                    id<MTLBuffer> bg = to_buf(g_raw.data(), g_raw.size() * 4);
+                    id<MTLBuffer> bqr = to_buf(nullptr, q_raw.size() * 4);
+                    id<MTLBuffer> bkvk = to_buf(nullptr, n_kv * cap * HD * 2);
+                    id<MTLBuffer> bkvv = to_buf(nullptr, n_kv * cap * HD * 2);
+                    id<MTLBuffer> bout = to_buf(nullptr, q_raw.size() * 2);
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:mg_pso("mg_qk_norm_rope_store")];
+                    [enc setBuffer:bq offset:0 atIndex:0]; [enc setBuffer:bk offset:0 atIndex:1];
+                    [enc setBuffer:bv offset:0 atIndex:2]; [enc setBuffer:bqr offset:0 atIndex:3];
+                    [enc setBuffer:bkvk offset:0 atIndex:4]; [enc setBuffer:bkvv offset:0 atIndex:5];
+                    [enc setBytes:&pos0 length:4 atIndex:6]; [enc setBytes:&cap length:4 atIndex:7];
+                    [enc setBytes:&use_ring length:4 atIndex:8]; [enc setBytes:&theta length:4 atIndex:9];
+                    [enc setBytes:&eps length:4 atIndex:10]; [enc setBytes:&qk_sc length:4 atIndex:11];
+                    [enc setBytes:&n_kv length:4 atIndex:12]; [enc setBytes:&n_q length:4 atIndex:13];
+                    [enc dispatchThreadgroups:MTLSizeMake(n_kv + n_q, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                    [enc setComputePipelineState:mg_pso("mg_gqa_attn_gated")];
+                    [enc setBuffer:bqr offset:0 atIndex:0]; [enc setBuffer:bg offset:0 atIndex:1];
+                    [enc setBuffer:bkvk offset:0 atIndex:2]; [enc setBuffer:bkvv offset:0 atIndex:3];
+                    [enc setBuffer:bout offset:0 atIndex:4]; [enc setBytes:&pos0 length:4 atIndex:5];
+                    [enc setBytes:&win length:4 atIndex:6]; [enc setBytes:&cap length:4 atIndex:7];
+                    [enc setBytes:&use_ring length:4 atIndex:8]; [enc setBytes:&n_q length:4 atIndex:9];
+                    [enc setBytes:&n_kv length:4 atIndex:10];
+                    [enc dispatchThreadgroups:MTLSizeMake(n_q, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    const __fp16* got = (const __fp16*)[bout contents];
+                    double max_err = 0.0;
+                    for (size_t i = 0; i < ref_out.size(); ++i) max_err = std::max(max_err, std::fabs((double)(float)got[i] - ref_out[i]));
+                    bool ok = max_err < 3e-3;
+                    printf("[%s] %-36s max_err=%.2e\n", ok ? "PASS" : "FAIL", "MuseGlimmer QK-Norm+RoPE+Gated GQA", max_err);
+                    if (!ok) ++fails;
+                }
+
+                // 4. mg_lm_head_smallm_q8 (M=16 softcapped logits + exact argmax!)
+                {
+                    const uint32_t M = 16, V = 2048, H = 256, NG = H / 64, KU = H / 4, save_lg = 1;
+                    const uint32_t n_blks = (V + 31) / 32;
+                    const float out_m = 0.196116135f, scap = 20.0f;
+                    std::vector<__fp16> x_h((size_t)M * H);
+                    for (auto& v : x_h) v = (__fp16)(ud(rng) * 0.5f);
+                    std::vector<uint32_t> W((size_t)V * KU);
+                    std::vector<uint16_t> S((size_t)V * NG), B((size_t)V * NG);
+                    for (uint32_t r = 0; r < V; ++r) {
+                        for (uint32_t g = 0; g < NG; ++g) {
+                            S[r * NG + g] = f32_to_bf16(0.01f);
+                            B[r * NG + g] = f32_to_bf16(-1.28f);
+                        }
+                        for (uint32_t u = 0; u < KU; ++u) W[r * KU + u] = rng();
+                    }
+                    std::vector<uint32_t> ref_arg(M, 0);
+                    std::vector<double> ref_lg((size_t)M * V, 0.0);
+                    for (uint32_t m = 0; m < M; ++m) {
+                        double bv = -1e30; uint32_t bi = 0;
+                        for (uint32_t r = 0; r < V; ++r) {
+                            double acc = 0.0;
+                            for (uint32_t k = 0; k < H; ++k) {
+                                uint32_t q = (W[r * KU + (k >> 2)] >> ((k & 3) * 8)) & 0xFFu;
+                                double wv = (double)q * bf16_to_f32(S[r * NG + (k >> 6)]) + bf16_to_f32(B[r * NG + (k >> 6)]);
+                                acc += wv * (double)(float)x_h[m * H + k];
+                            }
+                            double lg = scap * std::tanh((acc * out_m) / scap);
+                            ref_lg[m * V + r] = lg;
+                            if (lg > bv) { bv = lg; bi = r; }
+                        }
+                        ref_arg[m] = bi;
+                    }
+                    id<MTLBuffer> bx = to_buf(x_h.data(), x_h.size() * 2);
+                    id<MTLBuffer> bw = to_buf(W.data(), W.size() * 4);
+                    id<MTLBuffer> bs = to_buf(S.data(), S.size() * 2);
+                    id<MTLBuffer> bb = to_buf(B.data(), B.size() * 2);
+                    id<MTLBuffer> blg = to_buf(nullptr, M * V * 4);
+                    id<MTLBuffer> bbv = to_buf(nullptr, M * n_blks * 4);
+                    id<MTLBuffer> bbi = to_buf(nullptr, M * n_blks * 4);
+                    id<MTLBuffer> bot = to_buf(nullptr, M * 4);
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:mg_pso("mg_lm_head_smallm_q8")];
+                    [enc setBuffer:bx offset:0 atIndex:0]; [enc setBuffer:bw offset:0 atIndex:1];
+                    [enc setBuffer:bs offset:0 atIndex:2]; [enc setBuffer:bb offset:0 atIndex:3];
+                    [enc setBuffer:blg offset:0 atIndex:4]; [enc setBuffer:bbv offset:0 atIndex:5];
+                    [enc setBuffer:bbi offset:0 atIndex:6]; [enc setBytes:&V length:4 atIndex:7];
+                    [enc setBytes:&H length:4 atIndex:8]; [enc setBytes:&M length:4 atIndex:9];
+                    [enc setBytes:&out_m length:4 atIndex:10]; [enc setBytes:&scap length:4 atIndex:11];
+                    [enc setBytes:&save_lg length:4 atIndex:12];
+                    [enc dispatchThreadgroups:MTLSizeMake(n_blks, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc setComputePipelineState:mg_pso("mg_argmax_reduce")];
+                    [enc setBuffer:bbv offset:0 atIndex:0]; [enc setBuffer:bbi offset:0 atIndex:1];
+                    [enc setBuffer:bot offset:0 atIndex:2]; [enc setBytes:&n_blks length:4 atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    const float* glg = (const float*)[blg contents];
+                    const uint32_t* got = (const uint32_t*)[bot contents];
+                    double max_err = 0.0;
+                    for (size_t i = 0; i < ref_lg.size(); ++i) max_err = std::max(max_err, std::fabs((double)glg[i] - ref_lg[i]));
+                    int match = 0;
+                    for (uint32_t m = 0; m < M; ++m) if (got[m] == ref_arg[m]) ++match;
+                    bool ok = (match == (int)M) && (max_err < 3e-3);
+                    printf("[%s] %-36s %d/%u argmax, max_err=%.2e\n", ok ? "PASS" : "FAIL", "MuseGlimmer LM-Head AMX16+Softcap", match, M, max_err);
+                    if (!ok) ++fails;
+                }
+
+                // Helper for Q8 GEMV/GEMM tests
+                auto test_q8_matmul = [&](const char* kname, const char* label,
+                                          uint32_t M, uint32_t N, uint32_t K,
+                                          MTLSize grid, MTLSize tpg, bool pass_M, double tol) {
+                    const uint32_t NG = K / 64, KU = K / 4;
+                    std::vector<__fp16> x_h((size_t)M * K);
+                    for (auto& v : x_h) v = (__fp16)(ud(rng) * 0.5f);
+                    std::vector<uint32_t> W((size_t)N * KU);
+                    std::vector<uint16_t> S((size_t)N * NG), B((size_t)N * NG);
+                    for (uint32_t r = 0; r < N; ++r) {
+                        for (uint32_t g = 0; g < NG; ++g) {
+                            S[r * NG + g] = f32_to_bf16(0.004f + 0.002f * std::fabs(ud(rng)));
+                            B[r * NG + g] = f32_to_bf16(-0.5f * ud(rng));
+                        }
+                        for (uint32_t u = 0; u < KU; ++u) W[r * KU + u] = rng();
+                    }
+                    std::vector<double> ref((size_t)M * N, 0.0);
+                    for (uint32_t m = 0; m < M; ++m)
+                        for (uint32_t r = 0; r < N; ++r) {
+                            double acc = 0.0;
+                            for (uint32_t k = 0; k < K; ++k) {
+                                uint32_t q = (W[r * KU + (k >> 2)] >> ((k & 3) * 8)) & 0xFFu;
+                                double wv = (double)q * bf16_to_f32(S[r * NG + (k >> 6)]) + bf16_to_f32(B[r * NG + (k >> 6)]);
+                                acc += wv * (double)(float)x_h[m * K + k];
+                            }
+                            ref[m * N + r] = acc;
+                        }
+                    id<MTLBuffer> bx = to_buf(x_h.data(), x_h.size() * 2);
+                    id<MTLBuffer> bw = to_buf(W.data(), W.size() * 4);
+                    id<MTLBuffer> bs = to_buf(S.data(), S.size() * 2);
+                    id<MTLBuffer> bb = to_buf(B.data(), B.size() * 2);
+                    id<MTLBuffer> bo = to_buf(nullptr, (size_t)M * N * 4);
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:mg_pso(kname)];
+                    [enc setBuffer:bx offset:0 atIndex:0]; [enc setBuffer:bw offset:0 atIndex:1];
+                    [enc setBuffer:bs offset:0 atIndex:2]; [enc setBuffer:bb offset:0 atIndex:3];
+                    [enc setBuffer:bo offset:0 atIndex:4];
+                    [enc setBytes:&N length:4 atIndex:5]; [enc setBytes:&K length:4 atIndex:6];
+                    if (pass_M) [enc setBytes:&M length:4 atIndex:7];
+                    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tpg];
+                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    const float* got = (const float*)[bo contents];
+                    double max_err = 0.0;
+                    for (size_t i = 0; i < ref.size(); ++i) max_err = std::max(max_err, std::fabs((double)got[i] - ref[i]));
+                    bool ok = max_err < tol;
+                    printf("[%s] %-36s max_err=%.2e\n", ok ? "PASS" : "FAIL", label, max_err);
+                    if (!ok) ++fails;
+                };
+
+                // 5. mg_qgemv_q8_g64 (M=1, N=256, K=512, 64t)
+                test_q8_matmul("mg_qgemv_q8_g64", "MuseGlimmer Q8 GEMV (M=1, 256x512)",
+                               1, 256, 512, MTLSizeMake((256 + 3) / 4, 1, 1), MTLSizeMake(64, 1, 1), false, 3e-3);
+
+                // 6. mg_qgemm_q8_amx32_m8 (M=8, N=128, K=512)
+                test_q8_matmul("mg_qgemm_q8_amx32_m8", "MuseGlimmer Q8 AMX32 M8 (8, 128x512)",
+                               8, 128, 512, MTLSizeMake((128 + 31) / 32, 1, 1), MTLSizeMake(128, 1, 1), true, 3e-3);
+
+                // 7. mg_qgemm_q8_amx32_m16 (M=16, N=128, K=512)
+                test_q8_matmul("mg_qgemm_q8_amx32_m16", "MuseGlimmer Q8 AMX32 M16 (16,128x512)",
+                               16, 128, 512, MTLSizeMake((128 + 31) / 32, 1, 1), MTLSizeMake(128, 1, 1), true, 3e-3);
+
+                // 8. mg_qgemm_prefill_64x64_q8 (M=75, N=192, K=512 — interior & boundary tiles!)
+                //    Note: FP16 weight staging in sB matches FP16-dequantized reference to ~2e-5 (max_err vs FP64 ~5e-3 on |out|~3)
+                test_q8_matmul("mg_qgemm_prefill_64x64_q8", "MuseGlimmer Q8 Prefill64 (75,192x512)",
+                               75, 192, 512, MTLSizeMake((192 + 63) / 64, (75 + 63) / 64, 1), MTLSizeMake(128, 1, 1), true, 8e-3);
+
+                // 9. mg_qgemm_q8_amx16n_sk4 (M=8, N=256, K=512 — 16 rows/TG, Split-K4)
+                test_q8_matmul("mg_qgemm_q8_amx16n_sk4", "MuseGlimmer Q8 AMX16N SK4 (8,256x512)",
+                               8, 256, 512, MTLSizeMake((256 + 15) / 16, 1, 1), MTLSizeMake(128, 1, 1), true, 3e-3);
+
+                // 10. mg_lm_head_m1_q8 (V=2048, H=256, 64t, softcap + exact argmax!)
+                {
+                    const uint32_t V = 2048, H = 256, NG = H / 64, KU = H / 4, save_lg = 1;
+                    const uint32_t n_blks = (V + 7) / 8;
+                    const float out_m = 0.196116135f, scap = 20.0f;
+                    std::vector<__fp16> x_h(H);
+                    for (auto& v : x_h) v = (__fp16)(ud(rng) * 0.5f);
+                    std::vector<uint32_t> W((size_t)V * KU);
+                    std::vector<uint16_t> S((size_t)V * NG), B((size_t)V * NG);
+                    for (uint32_t r = 0; r < V; ++r) {
+                        for (uint32_t g = 0; g < NG; ++g) {
+                            S[r * NG + g] = f32_to_bf16(0.01f);
+                            B[r * NG + g] = f32_to_bf16(-1.28f);
+                        }
+                        for (uint32_t u = 0; u < KU; ++u) W[r * KU + u] = rng();
+                    }
+                    double bv = -1e30; uint32_t ref_arg = 0;
+                    std::vector<double> ref_lg(V, 0.0);
+                    for (uint32_t r = 0; r < V; ++r) {
+                        double acc = 0.0;
+                        for (uint32_t k = 0; k < H; ++k) {
+                            uint32_t q = (W[r * KU + (k >> 2)] >> ((k & 3) * 8)) & 0xFFu;
+                            double wv = (double)q * bf16_to_f32(S[r * NG + (k >> 6)]) + bf16_to_f32(B[r * NG + (k >> 6)]);
+                            acc += wv * (double)(float)x_h[k];
+                        }
+                        double lg = scap * std::tanh((acc * out_m) / scap);
+                        ref_lg[r] = lg;
+                        if (lg > bv) { bv = lg; ref_arg = r; }
+                    }
+                    id<MTLBuffer> bx = to_buf(x_h.data(), x_h.size() * 2);
+                    id<MTLBuffer> bw = to_buf(W.data(), W.size() * 4);
+                    id<MTLBuffer> bs = to_buf(S.data(), S.size() * 2);
+                    id<MTLBuffer> bb = to_buf(B.data(), B.size() * 2);
+                    id<MTLBuffer> blg = to_buf(nullptr, V * 4);
+                    id<MTLBuffer> bbv = to_buf(nullptr, n_blks * 4);
+                    id<MTLBuffer> bbi = to_buf(nullptr, n_blks * 4);
+                    id<MTLBuffer> bot = to_buf(nullptr, 4);
+                    uint32_t M1 = 1;
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:mg_pso("mg_lm_head_m1_q8")];
+                    [enc setBuffer:bx offset:0 atIndex:0]; [enc setBuffer:bw offset:0 atIndex:1];
+                    [enc setBuffer:bs offset:0 atIndex:2]; [enc setBuffer:bb offset:0 atIndex:3];
+                    [enc setBuffer:blg offset:0 atIndex:4]; [enc setBuffer:bbv offset:0 atIndex:5];
+                    [enc setBuffer:bbi offset:0 atIndex:6]; [enc setBytes:&V length:4 atIndex:7];
+                    [enc setBytes:&H length:4 atIndex:8]; [enc setBytes:&out_m length:4 atIndex:9];
+                    [enc setBytes:&scap length:4 atIndex:10]; [enc setBytes:&save_lg length:4 atIndex:11];
+                    [enc dispatchThreadgroups:MTLSizeMake(n_blks, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    [enc setComputePipelineState:mg_pso("mg_argmax_reduce")];
+                    [enc setBuffer:bbv offset:0 atIndex:0]; [enc setBuffer:bbi offset:0 atIndex:1];
+                    [enc setBuffer:bot offset:0 atIndex:2]; [enc setBytes:&n_blks length:4 atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(M1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    const float* glg = (const float*)[blg contents];
+                    const uint32_t got_arg = *(const uint32_t*)[bot contents];
+                    double max_err = 0.0;
+                    for (uint32_t r = 0; r < V; ++r) max_err = std::max(max_err, std::fabs((double)glg[r] - ref_lg[r]));
+                    bool ok = (got_arg == ref_arg) && (max_err < 3e-3);
+                    printf("[%s] %-36s argmax=%s, max_err=%.2e\n", ok ? "PASS" : "FAIL", "MuseGlimmer LM-Head M1+Softcap", got_arg == ref_arg ? "exact" : "DIFF", max_err);
+                    if (!ok) ++fails;
+                }
+            }
+        }
+    }
+
     printf("\n=== SUMMARY: %s (%d failures) ===\n", fails == 0 ? "ALL TESTS PASSED" : "FAILED", fails);
     return fails ? 1 : 0;
 }

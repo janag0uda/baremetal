@@ -246,6 +246,9 @@ final class BaremetalViewModel: ObservableObject {
                     } else if mt == "nemochonk" || mt == "mistral_large5" || tmt == "nemochonk" {
                         arch = "nemochonk"
                         label = "NemoChonk-Nano-95B-A7B"
+                    } else if mt == "muse_glimmer" || tmt == "muse_glimmer_text" {
+                        arch = "muse_glimmer"
+                        label = "Muse-Glimmer-1.5-30B"
                     } else {
                         continue
                     }
@@ -328,7 +331,7 @@ final class BaremetalViewModel: ObservableObject {
         if selectedArch == "qwen4_moe" {
             args += ["--ple-io", pleRam ? "ram" : "mmap"]
             if kvInt8 { args += ["--kv", "int8"] }
-        } else {
+        } else if selectedArch != "muse_glimmer" {
             args += ["--mtp", "\(mtpK)"]
         }
 

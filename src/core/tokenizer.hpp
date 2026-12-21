@@ -694,10 +694,14 @@ public:
             token_to_id_[kv.first] = id;
             id_to_token_[id] = kv.first;
         }
-        auto is_music_code_token = [](const std::string& s) -> bool {
-            if (s.size() != 9 || s[0] != '<' || s[1] != '|' || s[7] != '|' || s[8] != '>') return false;
-            for (int k = 2; k < 7; ++k) if (s[k] < '0' || s[k] > '9') return false;
-            return true;
+        auto skip_special_scan = [](const std::string& s) -> bool {
+            if (s.size() == 9 && s[0] == '<' && s[1] == '|' && s[7] == '|' && s[8] == '>') {
+                bool digits = true;
+                for (int k = 2; k < 7; ++k) if (s[k] < '0' || s[k] > '9') { digits = false; break; }
+                if (digits) return true;
+            }
+            if (s.rfind("<|reserved_special_token_", 0) == 0) return true;
+            return false;
         };
         if (root.contains("added_tokens")) {
             for (const auto& at : root["added_tokens"].arr) {
@@ -706,16 +710,49 @@ public:
                 token_to_id_[content_str] = id;
                 id_to_token_[id] = content_str;
                 if (id >= 0 && (size_t)id < is_added_token_.size()) is_added_token_[id] = 1;
-                if (!is_music_code_token(content_str)) {
+                if (!skip_special_scan(content_str)) {
                     special_tokens_.push_back({content_str, id});
                 }
-                if (content_str == "<|endoftext|>") eos_id = id;
+                if (content_str == "<|endoftext|>" || content_str == "<|end_of_text|>") eos_id = id;
+                if (content_str == "<|begin_of_text|>") bos_id = id;
                 if (content_str == "<|im_start|>") im_start_id = id;
-                if (content_str == "<|im_end|>") im_end_id = id;
+                if (content_str == "<|im_end|>" || content_str == "<|eot|>") im_end_id = id;
             }
         }
         std::sort(special_tokens_.begin(), special_tokens_.end(),
                   [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+
+        // Extract custom HF Split regex (e.g. Muse-Glimmer / o200k \p{N}{1,3}) when present
+        if (root.contains("pre_tokenizer") && root["pre_tokenizer"].is_obj()) {
+            std::string found_regex;
+            const auto& pt = root["pre_tokenizer"];
+            auto check_node = [&](const JsonValue& node) {
+                if (node.is_obj() && node.contains("type") && node["type"].as_str() == "Split" &&
+                    node.contains("pattern") && node["pattern"].is_obj() &&
+                    node["pattern"].contains("Regex") && node["pattern"]["Regex"].is_str()) {
+                    found_regex = node["pattern"]["Regex"].as_str();
+                }
+            };
+            check_node(pt);
+            if (found_regex.empty() && pt.contains("pretokenizers") && pt["pretokenizers"].is_arr()) {
+                for (const auto& sub : pt["pretokenizers"].arr) {
+                    check_node(sub);
+                    if (!found_regex.empty()) break;
+                }
+            }
+            // Use NSRegularExpression for non-Qwen patterns (e.g., \p{N}{1,3})
+            if (!found_regex.empty() && found_regex.find("\\p{N}{1,3}") != std::string::npos) {
+                tekken_pattern_ = found_regex;
+#ifdef __OBJC__
+                NSString* pat = [NSString stringWithUTF8String:tekken_pattern_.c_str()];
+                NSError* err = nil;
+                tekken_regex_ = [NSRegularExpression regularExpressionWithPattern:pat options:0 error:&err];
+                if (!tekken_regex_) {
+                    fprintf(stderr, "[tokenizer] custom HF regex compile warning: %s\n", [[err localizedDescription] UTF8String]);
+                }
+#endif
+            }
+        }
 
         const auto& merges = root["model"]["merges"].arr;
         merge_ranks_.reserve(merges.size() * 2);
@@ -750,8 +787,12 @@ public:
                 size_t f = text.find(sp.first, pos);
                 if (f != std::string::npos && f < next_sp) next_sp = f;
             }
-            auto chunks = tekken_mode_ ? pre_tokenize_tekken(text.substr(pos, next_sp - pos))
-                                       : pre_tokenize(text.substr(pos, next_sp - pos));
+            bool use_regex = tekken_mode_;
+#ifdef __OBJC__
+            if (tekken_regex_ != nil) use_regex = true;
+#endif
+            auto chunks = use_regex ? pre_tokenize_tekken(text.substr(pos, next_sp - pos))
+                                    : pre_tokenize(text.substr(pos, next_sp - pos));
             if (tekken_mode_) {
                 for (const auto& c : chunks) bpe_encode_chunk_tekken(c, ids);
             } else {

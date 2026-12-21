@@ -155,6 +155,7 @@ int main(int argc, char** argv) {
     bool keep_alive_set = false;
     bool mtp_set = false;
     bool dflash_disabled = false;
+    bool dflash_explicit = false;
     bool raw_mode = false;
     bool chat_mode = false;
     bool no_think = false;
@@ -191,8 +192,8 @@ int main(int argc, char** argv) {
         else if (!strcmp(a, "--no-lock")) lopts.lock_core = false;
         else if (!strcmp(a, "--ple-io") && i + 1 < argc) lopts.ple_ram = (!strcmp(argv[++i], "ram"));
         else if (!strcmp(a, "--kv") && i + 1 < argc) lopts.kv_int8 = (!strcmp(argv[++i], "int8"));
-        else if (!strcmp(a, "--dflash") && i + 1 < argc) { lopts.dflash_dir = argv[++i]; dflash_disabled = false; }
-        else if (!strcmp(a, "--no-dflash")) { dflash_disabled = true; lopts.dflash_dir.clear(); }
+        else if (!strcmp(a, "--dflash") && i + 1 < argc) { lopts.dflash_dir = argv[++i]; dflash_disabled = false; dflash_explicit = true; }
+        else if (!strcmp(a, "--no-dflash")) { dflash_disabled = true; dflash_explicit = false; lopts.dflash_dir.clear(); }
         else if (!strcmp(a, "--mtp") && i + 1 < argc) { lopts.mtp_k = atoi(argv[++i]); mtp_set = true; }
         else if (!strcmp(a, "--no-engram")) lopts.disable_engram = true;
         else if (!strcmp(a, "--warm")) { lopts.warm_pages = true; warm_set = true; }
@@ -235,18 +236,38 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (dflash_disabled || arch != baremetal::ModelArch::Qwen4Moe ||
-        access((lopts.dflash_dir + "/model.safetensors").c_str(), R_OK) != 0) {
+    if (arch == baremetal::ModelArch::MuseGlimmer && !dflash_disabled) {
+        if (!dflash_explicit) {
+            lopts.dflash_dir.clear();
+            const std::vector<std::string> mg_cands = {
+                lopts.model_dir + "/assistant",
+                home + "/.mlx-serve/models/kaisers/Muse-Glimmer-1.5-30B-DFlash2-MLX-8bit",
+                home + "/.mlx-serve/models/kaisers/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit"
+            };
+            for (const auto& cand : mg_cands) {
+                if (access((cand + "/model.safetensors").c_str(), R_OK) == 0) {
+                    lopts.dflash_dir = cand;
+                    break;
+                }
+            }
+        } else if (access((lopts.dflash_dir + "/model.safetensors").c_str(), R_OK) != 0) {
+            lopts.dflash_dir.clear();
+        }
+    } else if (dflash_disabled || arch != baremetal::ModelArch::Qwen4Moe ||
+               access((lopts.dflash_dir + "/model.safetensors").c_str(), R_OK) != 0) {
         lopts.dflash_dir.clear();
     }
 
     if (!ctx_set) {
         if (arch == baremetal::ModelArch::AceMusic) lopts.max_ctx = 16384;
         else if (serve) lopts.max_ctx = 131072;
-        else lopts.max_ctx = (arch == baremetal::ModelArch::Qwen38FlashNext || arch == baremetal::ModelArch::NemoChonk) ? 16384 : 8192;
+        else lopts.max_ctx = (arch == baremetal::ModelArch::Qwen38FlashNext || arch == baremetal::ModelArch::NemoChonk || arch == baremetal::ModelArch::MuseGlimmer) ? 16384 : 8192;
     }
     if (!mtp_set && arch == baremetal::ModelArch::NemoChonk) {
         lopts.mtp_k = 2;
+    }
+    if (!mtp_set && arch == baremetal::ModelArch::MuseGlimmer) {
+        lopts.mtp_k = 8; // default DFlash2 block size for Muse-Glimmer
     }
     if (!warm_set) {
         lopts.warm_pages = (serve || arch == baremetal::ModelArch::Qwen4Moe);
@@ -347,9 +368,14 @@ int main(int argc, char** argv) {
 
         // 4. Steady-state 256-token Chat Benchmark (identical prompt across engines)
         printf("\n=== 3. Chat 256-Token Decode Benchmark ===\n");
-        std::string chat_p = (arch == baremetal::ModelArch::NemoChonk)
-            ? "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Write a concise Python function to compute the longest increasing subsequence in O(n log n) time, with brief explanation.[/INST]"
-            : "<|im_start|>user\nWrite a concise Python function to compute the longest increasing subsequence in O(n log n) time, with brief explanation.<|im_end|>\n<|im_start|>assistant\n<think>";
+        std::string chat_p;
+        if (arch == baremetal::ModelArch::NemoChonk) {
+            chat_p = "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Write a concise Python function to compute the longest increasing subsequence in O(n log n) time, with brief explanation.[/INST]";
+        } else if (arch == baremetal::ModelArch::MuseGlimmer) {
+            chat_p = "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nReasoning strength: 8.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>Write a concise Python function to compute the longest increasing subsequence in O(n log n) time, with brief explanation.<|eot|><|start|>assistant to=user<|message|>";
+        } else {
+            chat_p = "<|im_start|>user\nWrite a concise Python function to compute the longest increasing subsequence in O(n log n) time, with brief explanation.<|im_end|>\n<|im_start|>assistant\n<think>";
+        }
         auto ids3 = eng->tokenizer().encode(chat_p);
         for (int r = 1; r <= 2; ++r) {
             auto s3 = run_once(*eng, info, ids3, 256, false);
@@ -404,6 +430,11 @@ int main(int argc, char** argv) {
             } else if (arch == baremetal::ModelArch::NemoChonk) {
                 full_prompt = "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]" + prompt + "[/INST]";
                 if (no_think) full_prompt += "[THINK][/THINK]";
+            } else if (arch == baremetal::ModelArch::MuseGlimmer) {
+                full_prompt = "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nReasoning strength: "
+                    + std::string(no_think ? "8" : "32")
+                    + ".\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>"
+                    + prompt + "<|eot|><|start|>assistant" + (no_think ? " to=user<|message|>" : "");
             } else if (chat_mode) {
                 full_prompt = "<|im_start|>user\n" + img_prefix + prompt + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
             }
@@ -411,6 +442,9 @@ int main(int argc, char** argv) {
         auto ids = eng->tokenizer().encode(full_prompt);
         if (raw_mode && arch == baremetal::ModelArch::NemoChonk && (ids.empty() || ids[0] != 1)) {
             ids.insert(ids.begin(), 1); // prepend <s> BOS for raw Mistral completion
+        }
+        if (raw_mode && arch == baremetal::ModelArch::MuseGlimmer && (ids.empty() || ids[0] != 200000)) {
+            ids.insert(ids.begin(), 200000); // prepend <|begin_of_text|> BOS for raw Muse-Glimmer completion
         }
 
         for (int run = 0; run < bench_runs; ++run) {

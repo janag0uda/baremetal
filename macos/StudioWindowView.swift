@@ -1432,7 +1432,7 @@ struct LLMDashboardWorkspace: View {
                 .cornerRadius(10)
 
                 HStack(spacing: 8) {
-                    TextField("Ask Qwen4 / Flash-Next / NemoChonk anything...", text: $vm.quickPrompt)
+                    TextField("Ask Qwen4 / Flash-Next / NemoChonk / Muse-Glimmer anything...", text: $vm.quickPrompt)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12.5))
                         .padding(.horizontal, 12)

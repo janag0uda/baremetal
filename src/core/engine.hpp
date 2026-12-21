@@ -82,22 +82,25 @@ inline ModelArch detect_arch(const std::string& model_dir) {
         if (mt == "qwen4_moe" || tmt == "qwen4_moe_text") return ModelArch::Qwen4Moe;
         if (mt == "qwen4_exp" || tmt == "qwen4_exp_text") return ModelArch::Qwen38FlashNext;
         if (mt == "nemochonk" || mt == "mistral_large5" || tmt == "nemochonk") return ModelArch::NemoChonk;
+        if (mt == "muse_glimmer" || tmt == "muse_glimmer_text") return ModelArch::MuseGlimmer;
         // Fallback by architectures array
         if (j.contains("architectures") && j["architectures"].is_arr() && !j["architectures"].arr.empty()) {
             std::string arch = j["architectures"].arr[0].as_str();
             if (arch.find("Qwen4Moe") != std::string::npos) return ModelArch::Qwen4Moe;
             if (arch.find("Qwen4Exp") != std::string::npos) return ModelArch::Qwen38FlashNext;
             if (arch.find("NemoChonk") != std::string::npos || arch.find("MistralLarge5") != std::string::npos) return ModelArch::NemoChonk;
+            if (arch.find("MuseGlimmer") != std::string::npos) return ModelArch::MuseGlimmer;
         }
     } catch (...) {}
     return ModelArch::Unknown;
 }
 
-// Backend factories (implemented in src/models/{qwen4,flash_next,nemochonk,acemusic}/engine.mm).
+// Backend factories (implemented in src/models/{qwen4,flash_next,nemochonk,acemusic,muse_glimmer}/engine.mm).
 std::unique_ptr<ModelEngine> create_qwen4_engine();
 std::unique_ptr<ModelEngine> create_flash_next_engine();
 std::unique_ptr<ModelEngine> create_nemochonk_engine();
 namespace acemusic { std::unique_ptr<ModelEngine> create_acemusic_engine(); }
+namespace muse_glimmer { std::unique_ptr<ModelEngine> create_muse_glimmer_engine(); }
 
 inline std::unique_ptr<ModelEngine> create_engine(ModelArch arch) {
     switch (arch) {
@@ -105,6 +108,7 @@ inline std::unique_ptr<ModelEngine> create_engine(ModelArch arch) {
         case ModelArch::Qwen38FlashNext: return create_flash_next_engine();
         case ModelArch::NemoChonk: return create_nemochonk_engine();
         case ModelArch::AceMusic: return acemusic::create_acemusic_engine();
+        case ModelArch::MuseGlimmer: return muse_glimmer::create_muse_glimmer_engine();
         default: return nullptr;
     }
 }
