@@ -20,6 +20,8 @@ cat > "$APP/Contents/Info.plist" << 'EOF'
     <string>BaremetalMenu</string>
     <key>CFBundleDisplayName</key>
     <string>baremetal</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -48,6 +50,13 @@ swiftc -O -parse-as-library \
     "$ROOT/macos/MusicStudioModel.swift" \
     "$ROOT/macos/StudioWindowView.swift" \
     -o "$APP/Contents/MacOS/BaremetalMenu"
+
+if [ -f "$ROOT/macos/AppIcon.icns" ]; then
+    cp "$ROOT/macos/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+fi
+
+touch "$APP"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP" 2>/dev/null || true
 
 echo "Built $APP successfully!"
 ls -lh "$APP/Contents/MacOS/BaremetalMenu"

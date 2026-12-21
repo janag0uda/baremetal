@@ -1084,6 +1084,13 @@ struct BaremetalPopoverView: View {
 @MainActor
 final class BaremetalAppState {
     static let shared = BaremetalAppState()
+    static let appIcon: NSImage? = {
+        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+           let img = NSImage(contentsOf: url) {
+            return img
+        }
+        return NSImage(named: "AppIcon")
+    }()
     let llmVM = BaremetalViewModel()
     let musicVM = MusicStudioViewModel()
 }
@@ -1096,6 +1103,11 @@ final class BaremetalAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Task { @MainActor in
+            if let icon = BaremetalAppState.appIcon {
+                NSApp.applicationIconImage = icon
+            }
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
             Task { @MainActor in self.openStudio(.music) }
         }

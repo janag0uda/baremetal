@@ -13,6 +13,9 @@ final class StudioWindowManager: NSObject, NSWindowDelegate {
         if let existing = window {
             existing.makeKeyAndOrderFront(nil)
             NSApp.setActivationPolicy(.regular)
+            if let icon = BaremetalAppState.appIcon {
+                NSApp.applicationIconImage = icon
+            }
             NSApp.activate(ignoringOtherApps: true)
             NotificationCenter.default.post(name: .studioSelectTab, object: initialTab)
             return
@@ -37,6 +40,9 @@ final class StudioWindowManager: NSObject, NSWindowDelegate {
         window = win
 
         NSApp.setActivationPolicy(.regular)
+        if let icon = BaremetalAppState.appIcon {
+            NSApp.applicationIconImage = icon
+        }
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -96,12 +102,19 @@ struct StudioWindowView: View {
         HStack(spacing: 16) {
             // Brand
             HStack(spacing: 8) {
-                Image(systemName: "waveform.circle.fill")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(
-                        LinearGradient(colors: [BMTheme.accent, Color(red: 1.0, green: 0.48, blue: 0.22)],
-                                       startPoint: .topLeading, endPoint: .bottomTrailing)
-                    )
+                if let icon = BaremetalAppState.appIcon {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 28, height: 28)
+                } else {
+                    Image(systemName: "waveform.circle.fill")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(
+                            LinearGradient(colors: [BMTheme.accent, Color(red: 1.0, green: 0.48, blue: 0.22)],
+                                           startPoint: .topLeading, endPoint: .bottomTrailing)
+                        )
+                }
                 VStack(alignment: .leading, spacing: 1) {
                     Text("baremetal studio")
                         .font(.system(size: 13.5, weight: .bold, design: .monospaced))
