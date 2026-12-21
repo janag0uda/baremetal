@@ -164,7 +164,7 @@ struct StudioWindowView: View {
                 status: llmVM.isTransitioning ? "wait" : (llmVM.health?.status ?? "off"),
                 accent: BMTheme.accent
             ) {
-                if llmVM.isOnline { llmVM.stopServer() } else { llmVM.startOrSwitchServer() }
+                if llmVM.isOnline { llmVM.unloadModel() } else { llmVM.startOrSwitchServer() }
             }
 
             engineStatusPill(
@@ -236,7 +236,7 @@ struct StudioWindowView: View {
         }
         .buttonStyle(.plain)
         .disabled(transitioning)
-        .help(online ? "Click to stop \(label)" : "Click to start \(label)")
+        .help(online ? "Click to unload \(label) model & free GPU/RAM (keeps app running)" : "Click to start \(label)")
     }
 }
 
@@ -347,7 +347,7 @@ struct MusicStudioWorkspace: View {
                             .foregroundColor(BMTheme.textMuted)
                         Spacer()
                         Button(action: { vm.stopMusicServer() }) {
-                            Text("Stop")
+                            Label("Unload", systemImage: "eject.fill")
                                 .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                                 .foregroundColor(BMTheme.red)
                                 .padding(.horizontal, 8)
@@ -357,6 +357,7 @@ struct MusicStudioWorkspace: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(vm.isTransitioning)
+                        .help("Unload ACE-Music model & free ~8.3 GB RAM (keeps app running)")
                     }
                     .padding(.horizontal, 11)
                     .padding(.vertical, 7.5)
@@ -1511,8 +1512,8 @@ struct LLMDashboardWorkspace: View {
                             .disabled(vm.isTransitioning)
 
                             if vm.isOnline {
-                                Button(action: { vm.stopServer() }) {
-                                    Label("Stop", systemImage: "stop.fill")
+                                Button(action: { vm.unloadModel() }) {
+                                    Label("Unload Model", systemImage: "eject.fill")
                                         .font(.system(size: 11.5, weight: .bold))
                                         .foregroundColor(BMTheme.red)
                                         .padding(.horizontal, 14)
@@ -1522,6 +1523,7 @@ struct LLMDashboardWorkspace: View {
                                 }
                                 .buttonStyle(.plain)
                                 .disabled(vm.isTransitioning)
+                                .help("Unload loaded model & free GPU/RAM (keeps Baremetal Studio running)")
                             }
                         }
 
@@ -1613,7 +1615,9 @@ struct LLMDashboardWorkspace: View {
 
     private var liveEngineStatusCard: some View {
         let badge: String = {
-            if vm.isTransitioning { return vm.transitionLabel.hasPrefix("Stopping") ? "STOPPING" : "SWITCHING" }
+            if vm.isTransitioning {
+                return (vm.transitionLabel.hasPrefix("Stopping") || vm.transitionLabel.hasPrefix("Unloading")) ? "UNLOADING" : "SWITCHING"
+            }
             guard vm.isOnline, let h = vm.health else { return "OFFLINE" }
             if h.busy == true { return "BUSY" }
             return h.status.uppercased()
@@ -1634,6 +1638,20 @@ struct LLMDashboardWorkspace: View {
                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                     .foregroundColor(BMTheme.textMuted)
                 Spacer()
+                if vm.isOnline {
+                    Button(action: { vm.unloadModel() }) {
+                        Label("Unload Model", systemImage: "eject.fill")
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(BMTheme.red)
+                            .padding(.horizontal, 7.5)
+                            .padding(.vertical, 3)
+                            .background(BMTheme.red.opacity(0.14))
+                            .cornerRadius(5)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(vm.isTransitioning)
+                    .help("Unload loaded model & free GPU/RAM (keeps Baremetal Studio running)")
+                }
                 Button(action: { Task { await vm.refreshNow() } }) {
                     Label("Refresh", systemImage: "arrow.clockwise")
                         .font(.system(size: 9.5, weight: .semibold))

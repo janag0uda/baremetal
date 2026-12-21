@@ -364,7 +364,8 @@ final class BaremetalViewModel: ObservableObject {
         if decoded.status == "ready" && !isTransitioning {
             if statusNote.hasPrefix("Switching") || statusNote.hasPrefix("Launching") ||
                statusNote.hasPrefix("Stopped") || statusNote.hasPrefix("Failed") ||
-               statusNote.hasPrefix("Auto-Restart") {
+               statusNote.hasPrefix("Auto-Restart") || statusNote.hasPrefix("Model unloaded") ||
+               statusNote.hasPrefix("Unloading") {
                 statusNote = ""
             }
         }
@@ -673,6 +674,11 @@ final class BaremetalViewModel: ObservableObject {
         }
     }
 
+    func unloadModel() {
+        if autoRestart { setAutoRestart(false) }
+        stopServer()
+    }
+
     func stopServer() {
         guard !isTransitioning else { return }
         let pPort = port
@@ -683,8 +689,8 @@ final class BaremetalViewModel: ObservableObject {
         }
         pollGeneration &+= 1
         isTransitioning = true
-        transitionLabel = "Stopping :\(pPort)..."
-        statusNote = "Stopping server on :\(pPort)..."
+        transitionLabel = "Unloading model..."
+        statusNote = "Unloading model on :\(pPort)..."
         lastServerModelPath = ""
         lastSyncedServerKey = ""
         isOnline = false
@@ -704,8 +710,8 @@ final class BaremetalViewModel: ObservableObject {
                 self?.pollGeneration &+= 1
                 let paused = (self?.autoRestart == false)
                 self?.statusNote = paused
-                    ? "Stopped — GPU/RAM freed (Auto-Restart OFF)"
-                    : "Stopped — Auto-Restart ON (restarts within 60s)"
+                    ? "Model unloaded — GPU/RAM freed (app still running)"
+                    : "Model unloaded — Auto-Restart ON (reloads within 60s)"
             }
             try? await Task.sleep(nanoseconds: 250_000_000)
             await self?.pollOnce()
@@ -1139,23 +1145,26 @@ struct BaremetalPopoverView: View {
 
                 Button(action: {
                     if vm.isOnline {
-                        if vm.autoRestart { vm.setAutoRestart(false) }
-                        vm.stopServer()
+                        vm.unloadModel()
                     } else {
                         vm.startOrSwitchServer()
                     }
                 }) {
-                    Text(vm.isOnline ? "Quit Engine" : "Start")
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(vm.isOnline ? Color.red.opacity(0.22) : BMTheme.accent)
-                        .foregroundColor(vm.isOnline ? Color(red: 1.0, green: 0.48, blue: 0.48) : .black)
-                        .cornerRadius(6)
+                    HStack(spacing: 4) {
+                        Image(systemName: vm.isOnline ? "eject.fill" : "play.fill")
+                            .font(.system(size: 8.5, weight: .bold))
+                        Text(vm.isOnline ? "Unload Model" : "Load")
+                    }
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(vm.isOnline ? Color.red.opacity(0.22) : BMTheme.accent)
+                    .foregroundColor(vm.isOnline ? Color(red: 1.0, green: 0.48, blue: 0.48) : .black)
+                    .cornerRadius(6)
                 }
                 .buttonStyle(.plain)
                 .disabled(vm.isTransitioning)
-                .help(vm.isOnline ? "Pauses Auto-Restart and stops baremetal to free GPU/RAM" : "Start baremetal server")
+                .help(vm.isOnline ? "Unload loaded model & pause Auto-Restart to free GPU/RAM (keeps app running)" : "Load selected model on baremetal")
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
@@ -1268,8 +1277,8 @@ struct BaremetalPopoverView: View {
                         .buttonStyle(.plain)
                         .disabled(vm.isTransitioning)
 
-                        Button(action: { vm.stopServer() }) {
-                            Label("Stop", systemImage: "stop.fill")
+                        Button(action: { vm.unloadModel() }) {
+                            Label("Unload", systemImage: "eject.fill")
                                 .font(.system(size: 11, weight: .semibold))
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 6)
@@ -1279,6 +1288,7 @@ struct BaremetalPopoverView: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(!vm.isOnline || vm.isTransitioning)
+                        .help("Unload loaded model & free GPU/RAM (keeps app running)")
                     }
 
                     if !vm.statusNote.isEmpty {
@@ -1339,7 +1349,7 @@ struct BaremetalPopoverView: View {
                         .cornerRadius(6)
                 }
                 .buttonStyle(.plain)
-                .help("Quit BaremetalMenu")
+                .help("Quit BaremetalMenu App (leaves running models loaded)")
             }
         }
         .padding(14)

@@ -664,7 +664,8 @@ final class MusicStudioViewModel: ObservableObject {
 
         if decoded.status == "ready" && !isTransitioning {
             if serverNote.hasPrefix("Starting") || serverNote.hasPrefix("Loading") ||
-               serverNote.hasPrefix("ACE-Music server stopped") || serverNote.hasPrefix("Launch failed") {
+               serverNote.hasPrefix("ACE-Music server stopped") || serverNote.hasPrefix("ACE-Music unloaded") ||
+               serverNote.hasPrefix("Unloading") || serverNote.hasPrefix("Launch failed") {
                 serverNote = ""
             }
         }
@@ -826,10 +827,10 @@ final class MusicStudioViewModel: ObservableObject {
         let pPort = port
         pollGeneration &+= 1
         isTransitioning = true
-        transitionLabel = "Stopping :\(pPort)..."
+        transitionLabel = "Unloading ACE-Music..."
         isOnline = false
         health = nil
-        if !silent { serverNote = "Stopping ACE-Music server..." }
+        if !silent { serverNote = "Unloading ACE-Music on :\(pPort)..." }
 
         Task.detached(priority: .userInitiated) { [weak self] in
             Self.stopPortBlocking(port: pPort)
@@ -839,7 +840,7 @@ final class MusicStudioViewModel: ObservableObject {
                 self?.isTransitioning = false
                 self?.transitionLabel = ""
                 self?.pollGeneration &+= 1
-                if !silent { self?.serverNote = "ACE-Music server stopped (RAM freed)" }
+                if !silent { self?.serverNote = "ACE-Music unloaded — RAM freed (app still running)" }
             }
             try? await Task.sleep(nanoseconds: 200_000_000)
             await self?.pollHealth()
