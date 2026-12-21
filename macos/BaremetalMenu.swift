@@ -19,10 +19,15 @@ struct HealthResponse: Codable, Equatable {
     var arch: String?
     var arch_label: String?
     var spec_mode: String?
+    var supports_vision: Bool?
     var model: String?
     var model_path: String?
     var core_gb: Double?
     var max_ctx: Int?
+    var port: Int?
+    var ple_ram: Bool?
+    var kv_int8: Bool?
+    var mtp_k: Int?
     var residency_active: Bool?
     var residency_gb: Double?
     var prefill_bound_ms: Int?
@@ -82,6 +87,8 @@ func readUnifiedMemory() -> MemoryStats {
 final class BaremetalViewModel: ObservableObject {
     @Published var health: HealthResponse? = nil
     @Published var isOnline: Bool = false
+    @Published var isTransitioning: Bool = false
+    @Published var transitionLabel: String = ""
     @Published var memory: MemoryStats = readUnifiedMemory()
     @Published var decodeHistory: [Double] = []
     @Published var models: [DiscoveredModel] = []
@@ -93,6 +100,7 @@ final class BaremetalViewModel: ObservableObject {
     @Published var pleRam: Bool = true
     @Published var kvInt8: Bool = false
     @Published var mtpK: Int = 3
+    @Published var dflashBlock: Int = 8
     @Published var autoRestart: Bool = true
 
     // Quick test prompt
@@ -102,10 +110,89 @@ final class BaremetalViewModel: ObservableObject {
     @Published var copiedURL: Bool = false
     @Published var statusNote: String = ""
 
-    private var timer: Timer?
+    var isReady: Bool { isOnline && health?.status == "ready" && !isTransitioning }
+
+    private var pollTask: Task<Void, Never>?
     private var managedProcess: Process?
     private var lastRecordedDecode: Double = 0
     private var lastServerModelPath: String = ""
+    private var lastSyncedServerKey: String = ""
+    private var pollGeneration: UInt64 = 0
+    private var consecutiveFailures: Int = 0
+    private var offlineScanCounter: Int = 0
+    private var isAutoAttachedPort: Bool = false
+    private let httpSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        cfg.urlCache = nil
+        cfg.timeoutIntervalForRequest = 2.5
+        cfg.timeoutIntervalForResource = 3.0
+        return URLSession(configuration: cfg)
+    }()
+
+    static func canonicalPath(_ path: String) -> String {
+        let expanded = (path as NSString).expandingTildeInPath
+        return URL(fileURLWithPath: expanded).standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    static func parseMtpK(from specMode: String?) -> Int? {
+        guard let sm = specMode?.lowercased() else { return nil }
+        if sm == "none" || sm == "off" { return 0 }
+        if let r = sm.range(of: "mtp-k") {
+            let digits = sm[r.upperBound...].prefix(while: { $0.isNumber })
+            return Int(digits)
+        }
+        return nil
+    }
+
+    static func parseDflashBlock(from specMode: String?) -> Int? {
+        guard let sm = specMode?.lowercased() else { return nil }
+        if sm == "none" || sm == "off" { return 0 }
+        if let r = sm.range(of: "dflash2-b") {
+            let digits = sm[r.upperBound...].prefix(while: { $0.isNumber })
+            return Int(digits)
+        }
+        if sm.contains("b16") { return 16 }
+        if sm.contains("b8") { return 8 }
+        return nil
+    }
+
+    var hasPendingChanges: Bool {
+        guard isOnline, let h = health, let liveMP = h.model_path, !liveMP.isEmpty else { return false }
+        let sel = Self.canonicalPath(selectedModelPath)
+        let live = Self.canonicalPath(liveMP)
+        if sel != live { return true }
+        if let hc = h.max_ctx, hc > 0, maxCtx != hc { return true }
+        let arch = h.arch ?? models.first(where: { $0.id == sel })?.arch ?? ""
+        if arch == "qwen4_moe" {
+            if let hp = h.ple_ram, pleRam != hp { return true }
+            if let hk = h.kv_int8, kvInt8 != hk { return true }
+        } else if arch == "muse_glimmer" {
+            if let liveBlock = Self.parseDflashBlock(from: h.spec_mode), dflashBlock != liveBlock {
+                return true
+            }
+        } else if arch == "qwen4_exp" || arch == "nemochonk" {
+            if let liveMtp = Self.parseMtpK(from: h.spec_mode) ?? h.mtp_k, mtpK != liveMtp {
+                return true
+            }
+        }
+        return false
+    }
+
+    func applyArchDefaultsIfSwitched(to path: String) {
+        let canon = Self.canonicalPath(path)
+        if !lastServerModelPath.isEmpty && canon == lastServerModelPath { return }
+        guard let model = models.first(where: { $0.id == canon }) else { return }
+        let prevArch = health?.arch ?? ""
+        if model.arch != prevArch {
+            switch model.arch {
+            case "nemochonk": mtpK = 2
+            case "qwen4_exp": mtpK = 3
+            case "muse_glimmer": dflashBlock = 8
+            default: break
+            }
+        }
+    }
 
     static var projectRoot: String {
         if let env = ProcessInfo.processInfo.environment["BAREMETAL_ROOT"], !env.isEmpty {
@@ -163,58 +250,195 @@ final class BaremetalViewModel: ObservableObject {
     }
 
     func startPolling() {
-        timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
                 await self?.pollOnce()
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
         }
-        Task { await pollOnce() }
+    }
+
+    func refreshNow() async {
+        await pollOnce()
+    }
+
+    nonisolated static func isConnectionRefused(_ error: Error) -> Bool {
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain && ns.code == URLError.cannotConnectToHost.rawValue {
+            return true
+        }
+        if ns.domain == NSPOSIXErrorDomain && ns.code == Int(POSIXErrorCode.ECONNREFUSED.rawValue) {
+            return true
+        }
+        return false
+    }
+
+    nonisolated static func discoverListeningBaremetalPorts() -> [Int] {
+        let (_, out) = runShell("lsof -nP -a -c baremetal -iTCP -sTCP:LISTEN -Fn 2>/dev/null || true")
+        var ports: [Int] = []
+        for line in out.split(whereSeparator: \.isNewline) {
+            guard line.hasPrefix("n"), let colon = line.lastIndex(of: ":") else { continue }
+            let portStr = line[line.index(after: colon)...]
+            if let p = Int(portStr), p > 0, p < 65536, !ports.contains(p) {
+                ports.append(p)
+            }
+        }
+        return ports
+    }
+
+    private func probeHealth(port p: Int, timeout: TimeInterval = 2.5) async -> (HealthResponse?, Error?) {
+        guard let url = URL(string: "http://127.0.0.1:\(p)/health") else { return (nil, nil) }
+        var req = URLRequest(url: url)
+        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        req.timeoutInterval = timeout
+        do {
+            let (data, resp) = try await httpSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                return (nil, nil)
+            }
+            let decoded = try JSONDecoder().decode(HealthResponse.self, from: data)
+            if decoded.engine == "baremetal" && decoded.arch != "acemusic" {
+                return (decoded, nil)
+            }
+            return (nil, nil)
+        } catch {
+            return (nil, error)
+        }
+    }
+
+    private func applyOnlineHealth(_ decoded: HealthResponse, onPort activePort: Int) {
+        consecutiveFailures = 0
+        offlineScanCounter = 0
+        if port != activePort {
+            port = activePort
+            isAutoAttachedPort = (activePort != 8081)
+        }
+        if health != decoded { health = decoded }
+        if !isOnline { isOnline = true }
+
+        if let mp = decoded.model_path, !mp.isEmpty {
+            let canon = Self.canonicalPath(mp)
+            let serverKey = "\(canon)|\(activePort)|\(decoded.max_ctx ?? 0)|\(decoded.spec_mode ?? "")|\(decoded.ple_ram ?? false)|\(decoded.kv_int8 ?? false)|\(decoded.mtp_k ?? -1)"
+            if serverKey != lastSyncedServerKey {
+                if !lastServerModelPath.isEmpty && canon != lastServerModelPath {
+                    decodeHistory.removeAll()
+                    lastRecordedDecode = 0
+                }
+                if !models.contains(where: { $0.id == canon }) {
+                    scanModels()
+                }
+                if !models.contains(where: { $0.id == canon }) {
+                    let fallbackName = decoded.model ?? URL(fileURLWithPath: canon).lastPathComponent
+                    models.append(DiscoveredModel(
+                        id: canon,
+                        name: fallbackName,
+                        arch: decoded.arch ?? "unknown",
+                        archLabel: decoded.arch_label ?? decoded.arch ?? "Unknown",
+                        sizeGB: decoded.core_gb ?? 0
+                    ))
+                }
+                if selectedModelPath != canon { selectedModelPath = canon }
+                if let hc = decoded.max_ctx, [16384, 32768, 65536, 131072].contains(hc), maxCtx != hc {
+                    maxCtx = hc
+                }
+                if let hp = decoded.ple_ram, pleRam != hp { pleRam = hp }
+                if let hk = decoded.kv_int8, kvInt8 != hk { kvInt8 = hk }
+                let arch = decoded.arch ?? ""
+                if arch == "muse_glimmer" {
+                    if let b = Self.parseDflashBlock(from: decoded.spec_mode), dflashBlock != b {
+                        dflashBlock = b
+                    }
+                } else if arch == "qwen4_exp" || arch == "nemochonk" {
+                    if let k = Self.parseMtpK(from: decoded.spec_mode) ?? decoded.mtp_k, mtpK != k {
+                        mtpK = k
+                    }
+                }
+                lastSyncedServerKey = serverKey
+                lastServerModelPath = canon
+            } else if selectedModelPath.isEmpty {
+                selectedModelPath = canon
+            }
+        }
+
+        if decoded.status == "ready" && !isTransitioning {
+            if statusNote.hasPrefix("Switching") || statusNote.hasPrefix("Launching") ||
+               statusNote.hasPrefix("Stopped") || statusNote.hasPrefix("Failed") ||
+               statusNote.hasPrefix("Auto-Restart") {
+                statusNote = ""
+            }
+        }
+
+        if let tps = decoded.last_metrics?.decode_tok_s, tps > 0.1 {
+            if abs(tps - lastRecordedDecode) > 0.05 || decodeHistory.isEmpty {
+                lastRecordedDecode = tps
+                decodeHistory.append(tps)
+                if decodeHistory.count > 16 { decodeHistory.removeFirst() }
+            }
+        }
+    }
+
+    private func markOffline() {
+        if isOnline { isOnline = false }
+        if health != nil { health = nil }
+        lastServerModelPath = ""
+        lastSyncedServerKey = ""
     }
 
     func pollOnce() async {
-        memory = readUnifiedMemory()
-        guard let url = URL(string: "\(baseURL)/health") else { return }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 1.2
-        do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
-            if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
-                let decoded = try JSONDecoder().decode(HealthResponse.self, from: data)
-                self.health = decoded
-                self.isOnline = true
-                if let mp = decoded.model_path, !mp.isEmpty {
-                    if mp != lastServerModelPath {
-                        if !lastServerModelPath.isEmpty {
-                            decodeHistory.removeAll()
-                            lastRecordedDecode = 0
-                        }
-                        lastServerModelPath = mp
-                        selectedModelPath = mp
-                        if !models.contains(where: { $0.id == mp }) {
-                            scanModels()
-                        }
-                    } else if selectedModelPath.isEmpty {
-                        selectedModelPath = mp
-                    }
-                    if decoded.status == "ready" && (statusNote.hasPrefix("Switching") || statusNote.hasPrefix("Launching")) {
-                        statusNote = ""
-                    }
-                }
-                if let tps = decoded.last_metrics?.decode_tok_s, tps > 0.1 {
-                    if abs(tps - lastRecordedDecode) > 0.05 || decodeHistory.isEmpty {
-                        lastRecordedDecode = tps
-                        decodeHistory.append(tps)
-                        if decodeHistory.count > 16 { decodeHistory.removeFirst() }
-                    }
-                }
-            } else {
-                self.isOnline = false
-                self.health = nil
+        let mem = readUnifiedMemory()
+        if mem != memory { memory = mem }
+
+        let arNow = !FileManager.default.fileExists(atPath: noAutoRestartFlagPath)
+        if arNow != autoRestart { autoRestart = arNow }
+
+        if isTransitioning { return }
+        let gen = pollGeneration
+        let curPort = port
+
+        let (decoded, err) = await probeHealth(port: curPort, timeout: 2.5)
+        guard gen == pollGeneration, !isTransitioning else { return }
+
+        if let d = decoded {
+            applyOnlineHealth(d, onPort: curPort)
+            return
+        }
+
+        // Handle failure: immediate offline on connection refused, 2-strike debounce on timeout
+        if let e = err, !Self.isConnectionRefused(e) {
+            consecutiveFailures += 1
+            if consecutiveFailures < 2 && isOnline {
+                return
             }
-        } catch {
-            self.isOnline = false
-            self.health = nil
+        } else {
+            consecutiveFailures = 2
+        }
+
+        markOffline()
+
+        // Auto-discover a live baremetal LLM server on another port
+        offlineScanCounter += 1
+        var candidates = [8081, 8083, 8080, 8084].filter { $0 != curPort }
+        if offlineScanCounter % 4 == 1 {
+            let discovered = await Task.detached(priority: .utility) {
+                Self.discoverListeningBaremetalPorts()
+            }.value
+            guard gen == pollGeneration, !isTransitioning else { return }
+            for dp in discovered where dp != curPort && !candidates.contains(dp) {
+                candidates.append(dp)
+            }
+        }
+        for cp in candidates {
+            let (found, _) = await probeHealth(port: cp, timeout: 0.45)
+            guard gen == pollGeneration, !isTransitioning else { return }
+            if let fd = found {
+                applyOnlineHealth(fd, onPort: cp)
+                return
+            }
+        }
+        if isAutoAttachedPort {
+            port = 8081
+            isAutoAttachedPort = false
         }
     }
 
@@ -263,7 +487,7 @@ final class BaremetalViewModel: ObservableObject {
                         }
                     }
                     found.append(DiscoveredModel(
-                        id: modelDir,
+                        id: Self.canonicalPath(modelDir),
                         name: repo,
                         arch: arch,
                         archLabel: label,
@@ -272,13 +496,32 @@ final class BaremetalViewModel: ObservableObject {
                 }
             }
         }
+        // Keep active server model selectable even if outside ~/.mlx-serve/models
+        if let liveMP = health?.model_path, !liveMP.isEmpty {
+            let canon = Self.canonicalPath(liveMP)
+            if !found.contains(where: { $0.id == canon }) {
+                found.append(DiscoveredModel(
+                    id: canon,
+                    name: health?.model ?? URL(fileURLWithPath: canon).lastPathComponent,
+                    arch: health?.arch ?? "unknown",
+                    archLabel: health?.arch_label ?? health?.arch ?? "Unknown",
+                    sizeGB: health?.core_gb ?? 0
+                ))
+            }
+        }
         self.models = found
         if selectedModelPath.isEmpty, let first = found.first {
             selectedModelPath = first.id
+        } else if !selectedModelPath.isEmpty {
+            let canonSel = Self.canonicalPath(selectedModelPath)
+            if selectedModelPath != canonSel && found.contains(where: { $0.id == canonSel }) {
+                selectedModelPath = canonSel
+            }
         }
     }
 
     var menuBarLabel: String {
+        if isTransitioning { return "BM ↻" }
         guard isOnline, let h = health else { return "BM" }
         if h.busy == true { return "BM ···" }
         if h.status == "loading" || h.status == "warming" { return "BM ↻" }
@@ -289,6 +532,7 @@ final class BaremetalViewModel: ObservableObject {
     }
 
     var statusColor: Color {
+        if isTransitioning { return Color(red: 1.0, green: 0.68, blue: 0.20) }
         guard isOnline, let h = health else { return .gray }
         if h.busy == true { return Color(red: 0.25, green: 0.85, blue: 1.0) }
         switch h.status {
@@ -306,6 +550,7 @@ final class BaremetalViewModel: ObservableObject {
     }
 
     func startOrSwitchServer() {
+        guard !isTransitioning else { return }
         guard !selectedModelPath.isEmpty else {
             statusNote = "Select a model first"
             return
@@ -315,7 +560,7 @@ final class BaremetalViewModel: ObservableObject {
             return
         }
 
-        let targetPath = selectedModelPath
+        let targetPath = Self.canonicalPath(selectedModelPath)
         let targetName = URL(fileURLWithPath: targetPath).lastPathComponent
         let selectedArch = models.first(where: { $0.id == targetPath })?.arch ?? "qwen4_moe"
         var args = [
@@ -331,13 +576,25 @@ final class BaremetalViewModel: ObservableObject {
         if selectedArch == "qwen4_moe" {
             args += ["--ple-io", pleRam ? "ram" : "mmap"]
             if kvInt8 { args += ["--kv", "int8"] }
-        } else if selectedArch != "muse_glimmer" {
+        } else if selectedArch == "muse_glimmer" {
+            if dflashBlock == 0 {
+                args += ["--no-dflash"]
+            } else {
+                args += ["--mtp", "\(dflashBlock)"]
+            }
+        } else {
             args += ["--mtp", "\(mtpK)"]
         }
 
-        statusNote = "Switching to \(targetName)..."
+        let wasOnline = isOnline
+        pollGeneration &+= 1
+        isTransitioning = true
+        transitionLabel = wasOnline ? "Switching to \(targetName)..." : "Starting \(targetName)..."
+        statusNote = transitionLabel
         isOnline = false
         health = nil
+        lastServerModelPath = ""
+        lastSyncedServerKey = ""
         decodeHistory.removeAll()
         lastRecordedDecode = 0
 
@@ -371,7 +628,7 @@ final class BaremetalViewModel: ObservableObject {
                     if let err = errMsg {
                         self?.statusNote = "Switch failed: \(err)"
                     } else {
-                        self?.statusNote = "Launching \(targetName) (default)..."
+                        self?.statusNote = "Launching \(targetName) on :\(pPort)..."
                     }
                 }
             } else {
@@ -392,7 +649,7 @@ final class BaremetalViewModel: ObservableObject {
                         self?.managedProcess = proc
                         self?.statusNote = "Launching \(targetName) on :\(pPort)..."
                     }
-                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
                     if !proc.isRunning {
                         let tail = Self.readLastNonEmptyLine(path: directLog) ?? "exit code \(proc.terminationStatus)"
                         await MainActor.run {
@@ -406,19 +663,33 @@ final class BaremetalViewModel: ObservableObject {
                 }
             }
 
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            await MainActor.run {
+                self?.isTransitioning = false
+                self?.transitionLabel = ""
+                self?.pollGeneration &+= 1
+            }
             await self?.pollOnce()
         }
     }
 
     func stopServer() {
+        guard !isTransitioning else { return }
         let pPort = port
         let label = launchAgentLabel
         if let p = managedProcess, p.isRunning {
             p.terminate()
             managedProcess = nil
         }
+        pollGeneration &+= 1
+        isTransitioning = true
+        transitionLabel = "Stopping :\(pPort)..."
         statusNote = "Stopping server on :\(pPort)..."
+        lastServerModelPath = ""
+        lastSyncedServerKey = ""
+        isOnline = false
+        health = nil
+
         Task.detached(priority: .userInitiated) { [weak self] in
             let lockPath = "/tmp/baremetal-switching.lock"
             FileManager.default.createFile(atPath: lockPath, contents: Data())
@@ -428,12 +699,15 @@ final class BaremetalViewModel: ObservableObject {
             await MainActor.run {
                 self?.isOnline = false
                 self?.health = nil
+                self?.isTransitioning = false
+                self?.transitionLabel = ""
+                self?.pollGeneration &+= 1
                 let paused = (self?.autoRestart == false)
                 self?.statusNote = paused
                     ? "Stopped — GPU/RAM freed (Auto-Restart OFF)"
                     : "Stopped — Auto-Restart ON (restarts within 60s)"
             }
-            try? await Task.sleep(nanoseconds: 300_000_000)
+            try? await Task.sleep(nanoseconds: 250_000_000)
             await self?.pollOnce()
         }
     }
@@ -524,7 +798,7 @@ final class BaremetalViewModel: ObservableObject {
             return "plist write: \(error.localizedDescription)"
         }
 
-        let (rc, out) = runShell("UID_NUM=$(id -u); launchctl bootstrap \"gui/$UID_NUM\" \"\(plistPath)\"")
+        let (rc, out) = runShell("UID_NUM=$(id -u); launchctl enable \"gui/$UID_NUM/\(label)\" 2>/dev/null || true; launchctl bootstrap \"gui/$UID_NUM\" \"\(plistPath)\"")
         if rc != 0 {
             return out.isEmpty ? "launchctl exit \(rc)" : out
         }
@@ -690,11 +964,27 @@ struct BaremetalPopoverView: View {
                             pill("SPEC \(spec.uppercased())", color: BMTheme.accent)
                         }
                         if h.residency_active == true {
-                            pill("RESIDENT", color: BMTheme.green)
+                            pill("RESIDENT \(String(format: "%.1fG", h.residency_gb ?? h.core_gb ?? 0))", color: BMTheme.green)
+                        } else if h.status == "ready" {
+                            pill("IDLE · RAM FREE", color: BMTheme.textMuted)
                         }
                     }
+                    if h.status == "loading" || h.status == "warming" || h.status == "error",
+                       let st = h.stage, !st.isEmpty {
+                        Text(st)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(h.status == "error" ? BMTheme.red : BMTheme.amber)
+                            .lineLimit(2)
+                    }
+                } else if vm.isTransitioning {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text(vm.transitionLabel)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundColor(BMTheme.amber)
+                    }
                 } else {
-                    Text("Click Switch / Start below to boot baremetal on :\(vm.port)")
+                    Text(vm.statusNote.isEmpty ? "Click Start below to boot baremetal on :\(vm.port)" : vm.statusNote)
                         .font(.system(size: 10.5))
                         .foregroundColor(BMTheme.textMuted)
                 }
@@ -810,7 +1100,7 @@ struct BaremetalPopoverView: View {
                             .cornerRadius(6)
                     }
                     .buttonStyle(.plain)
-                    .disabled(!vm.isOnline || vm.quickBusy)
+                    .disabled(!vm.isReady || vm.quickBusy)
                 }
                 if !vm.quickReply.isEmpty {
                     Text(vm.quickReply)
@@ -864,6 +1154,7 @@ struct BaremetalPopoverView: View {
                         .cornerRadius(6)
                 }
                 .buttonStyle(.plain)
+                .disabled(vm.isTransitioning)
                 .help(vm.isOnline ? "Pauses Auto-Restart and stops baremetal to free GPU/RAM" : "Start baremetal server")
             }
             .padding(.horizontal, 10)
@@ -878,12 +1169,16 @@ struct BaremetalPopoverView: View {
                     HStack(spacing: 6) {
                         Picker("Model", selection: $vm.selectedModelPath) {
                             ForEach(vm.models) { m in
-                                Text("\(m.name) (\(m.archLabel), \(String(format: "%.0fG", m.sizeGB)))")
+                                let isLive = (vm.health?.model_path.map(BaremetalViewModel.canonicalPath) == m.id)
+                                Text("\(isLive ? "● " : "")\(m.name) (\(m.archLabel), \(String(format: "%.0fG", m.sizeGB)))")
                                     .tag(m.id)
                             }
                         }
                         .labelsHidden()
                         .pickerStyle(.menu)
+                        .onChange(of: vm.selectedModelPath) { _, newPath in
+                            vm.applyArchDefaultsIfSwitched(to: newPath)
+                        }
                         Button(action: { vm.scanModels() }) {
                             Image(systemName: "arrow.clockwise")
                                 .font(.system(size: 10.5, weight: .semibold))
@@ -905,7 +1200,20 @@ struct BaremetalPopoverView: View {
                             Toggle("INT8 KV", isOn: $vm.kvInt8)
                                 .toggleStyle(.checkbox)
                                 .font(.system(size: 10.5))
-                        } else {
+                        } else if selectedArch == "muse_glimmer" {
+                            HStack(spacing: 4) {
+                                Text("DFlash2")
+                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                    .foregroundColor(BMTheme.textMuted)
+                                Picker("DFlash2", selection: $vm.dflashBlock) {
+                                    Text("Off").tag(0)
+                                    Text("B=8").tag(8)
+                                    Text("B=16").tag(16)
+                                }
+                                .labelsHidden()
+                                .frame(width: 72)
+                            }
+                        } else if selectedArch == "nemochonk" {
                             HStack(spacing: 4) {
                                 Text("MTP")
                                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
@@ -919,9 +1227,25 @@ struct BaremetalPopoverView: View {
                                 .labelsHidden()
                                 .frame(width: 68)
                             }
+                        } else {
+                            HStack(spacing: 4) {
+                                Text("MTP")
+                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                    .foregroundColor(BMTheme.textMuted)
+                                Picker("MTP", selection: $vm.mtpK) {
+                                    Text("Off").tag(0)
+                                    Text("K=1").tag(1)
+                                    Text("K=2").tag(2)
+                                    Text("K=3").tag(3)
+                                    Text("K=4").tag(4)
+                                }
+                                .labelsHidden()
+                                .frame(width: 68)
+                            }
                         }
                         Spacer()
                         Picker("CTX", selection: $vm.maxCtx) {
+                            Text("16K").tag(16384)
                             Text("32K").tag(32768)
                             Text("64K").tag(65536)
                             Text("128K").tag(131072)
@@ -942,6 +1266,7 @@ struct BaremetalPopoverView: View {
                                 .cornerRadius(7)
                         }
                         .buttonStyle(.plain)
+                        .disabled(vm.isTransitioning)
 
                         Button(action: { vm.stopServer() }) {
                             Label("Stop", systemImage: "stop.fill")
@@ -953,7 +1278,7 @@ struct BaremetalPopoverView: View {
                                 .cornerRadius(7)
                         }
                         .buttonStyle(.plain)
-                        .disabled(!vm.isOnline)
+                        .disabled(!vm.isOnline || vm.isTransitioning)
                     }
 
                     if !vm.statusNote.isEmpty {
@@ -1021,9 +1346,16 @@ struct BaremetalPopoverView: View {
         .frame(width: 380)
         .background(BMTheme.bg)
         .preferredColorScheme(.dark)
+        .onAppear {
+            Task {
+                await vm.refreshNow()
+                await musicVM.refreshNow()
+            }
+        }
     }
 
     private var statusBadgeText: String {
+        if vm.isTransitioning { return "WAIT" }
         guard vm.isOnline, let h = vm.health else { return "OFFLINE" }
         if h.busy == true { return "GEN" }
         return h.status.uppercased()
@@ -1091,15 +1423,33 @@ final class BaremetalAppState {
         }
         return NSImage(named: "AppIcon")
     }()
+    private let activityToken: NSObjectProtocol
     let llmVM = BaremetalViewModel()
     let musicVM = MusicStudioViewModel()
+
+    private init() {
+        activityToken = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep],
+            reason: "Live baremetal server monitoring"
+        )
+    }
 }
 
 final class BaremetalAppDelegate: NSObject, NSApplicationDelegate {
+    private var observers: [NSObjectProtocol] = []
+
     @MainActor
     func openStudio(_ tab: StudioTab = .music) {
         let s = BaremetalAppState.shared
         StudioWindowManager.shared.open(llmVM: s.llmVM, musicVM: s.musicVM, initialTab: tab)
+    }
+
+    private func triggerRefresh() {
+        Task { @MainActor in
+            let s = BaremetalAppState.shared
+            await s.llmVM.refreshNow()
+            await s.musicVM.refreshNow()
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -1108,6 +1458,16 @@ final class BaremetalAppDelegate: NSObject, NSApplicationDelegate {
                 NSApp.applicationIconImage = icon
             }
         }
+        let nc = NotificationCenter.default
+        observers.append(nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.triggerRefresh()
+        })
+        observers.append(nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.triggerRefresh()
+        })
+        observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.triggerRefresh()
+        })
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
             Task { @MainActor in self.openStudio(.music) }
         }

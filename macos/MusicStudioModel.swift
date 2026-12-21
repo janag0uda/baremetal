@@ -291,9 +291,11 @@ final class StudioAudioPlayer: NSObject, ObservableObject {
 
     private func startUITimer() {
         uiTimer?.invalidate()
-        uiTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
+        let t = Timer(timeInterval: 0.08, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tickUI() }
         }
+        RunLoop.main.add(t, forMode: .common)
+        uiTimer = t
     }
 
     private func tickUI() {
@@ -503,9 +505,13 @@ final class MusicStudioViewModel: ObservableObject {
     // Dedicated ACE-Music server on port 8082 (runs side-by-side with LLM on 8081!)
     @Published var port: Int = 8082
     @Published var isOnline: Bool = false
+    @Published var isTransitioning: Bool = false
+    @Published var transitionLabel: String = ""
     @Published var health: HealthResponse? = nil
     @Published var serverNote: String = ""
     @Published var modelPath: String = ""
+
+    var isReady: Bool { isOnline && health?.status == "ready" && !isTransitioning }
 
     // Composer Inputs
     @Published var title: String = "Naam Hai Aaira"
@@ -558,10 +564,24 @@ final class MusicStudioViewModel: ObservableObject {
 
     let audio = StudioAudioPlayer()
 
-    private var pollTimer: Timer?
+    private var pollTask: Task<Void, Never>?
     private var musicProcess: Process?
     private var activeGenTask: Task<Void, Never>?
     private var surpriseIdx: Int = 0
+    private var pollGeneration: UInt64 = 0
+    private var consecutiveFailures: Int = 0
+    private var offlineScanCounter: Int = 0
+    private var lastLibraryModDate: Date? = nil
+    private var wasBusyExternally: Bool = false
+    private var isAutoAttachedPort: Bool = false
+    private let httpSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        cfg.urlCache = nil
+        cfg.timeoutIntervalForRequest = 2.5
+        cfg.timeoutIntervalForResource = 3.0
+        return URLSession(configuration: cfg)
+    }()
 
     var baseURL: String { "http://127.0.0.1:\(port)" }
     var binaryPath: String { "\(BaremetalViewModel.projectRoot)/baremetal" }
@@ -578,41 +598,158 @@ final class MusicStudioViewModel: ObservableObject {
     }
 
     func startPolling() {
-        pollTimer?.invalidate()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in await self?.pollHealth() }
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.pollHealth()
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
         }
-        Task { await pollHealth() }
+    }
+
+    func refreshNow() async {
+        await pollHealth()
+    }
+
+    private func probeMusicHealth(port p: Int, timeout: TimeInterval = 2.5) async -> (HealthResponse?, Error?) {
+        guard let url = URL(string: "http://127.0.0.1:\(p)/health") else { return (nil, nil) }
+        var req = URLRequest(url: url)
+        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        req.timeoutInterval = timeout
+        do {
+            let (data, resp) = try await httpSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                return (nil, nil)
+            }
+            let decoded = try JSONDecoder().decode(HealthResponse.self, from: data)
+            if decoded.engine == "baremetal" && decoded.arch == "acemusic" {
+                return (decoded, nil)
+            }
+            return (nil, nil)
+        } catch {
+            return (nil, error)
+        }
+    }
+
+    private func checkLibraryChangedOnDisk() async {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let mdir = "\(home)/.baremetal/music"
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: mdir),
+           let mod = attrs[.modificationDate] as? Date {
+            if lastLibraryModDate == nil {
+                lastLibraryModDate = mod
+            } else if mod != lastLibraryModDate {
+                lastLibraryModDate = mod
+                await refreshLibrary()
+            }
+        }
+    }
+
+    private func applyMusicOnline(_ decoded: HealthResponse, onPort activePort: Int) async {
+        let wasOffline = !isOnline
+        consecutiveFailures = 0
+        offlineScanCounter = 0
+        if port != activePort {
+            port = activePort
+            isAutoAttachedPort = (activePort != 8082)
+        }
+        if health != decoded { health = decoded }
+        if !isOnline { isOnline = true }
+
+        let isBusyNow = (decoded.busy == true)
+        if wasBusyExternally && !isBusyNow {
+            await refreshLibrary()
+        }
+        wasBusyExternally = isBusyNow
+
+        if decoded.status == "ready" && !isTransitioning {
+            if serverNote.hasPrefix("Starting") || serverNote.hasPrefix("Loading") ||
+               serverNote.hasPrefix("ACE-Music server stopped") || serverNote.hasPrefix("Launch failed") {
+                serverNote = ""
+            }
+        }
+        if wasOffline && decoded.status == "ready" {
+            await refreshLibrary()
+        }
     }
 
     func pollHealth() async {
-        guard let url = URL(string: "\(baseURL)/health") else { return }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 1.2
-        do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
-            if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
-                let decoded = try JSONDecoder().decode(HealthResponse.self, from: data)
-                let wasOffline = !isOnline
-                health = decoded
-                isOnline = true
-                if decoded.status == "ready" && (serverNote.hasPrefix("Starting") || serverNote.hasPrefix("Loading")) {
-                    serverNote = ""
-                }
-                if wasOffline && decoded.status == "ready" {
-                    await refreshLibrary()
-                }
-            } else {
-                isOnline = false
-                health = nil
+        await checkLibraryChangedOnDisk()
+        if isTransitioning { return }
+        let gen = pollGeneration
+        let curPort = port
+
+        let (decoded, err) = await probeMusicHealth(port: curPort, timeout: 2.5)
+        guard gen == pollGeneration, !isTransitioning else { return }
+
+        if let d = decoded {
+            await applyMusicOnline(d, onPort: curPort)
+            return
+        }
+
+        if let e = err, !BaremetalViewModel.isConnectionRefused(e) {
+            consecutiveFailures += 1
+            if consecutiveFailures < 2 && isOnline {
+                return
             }
-        } catch {
-            isOnline = false
-            health = nil
+        } else {
+            consecutiveFailures = 2
+        }
+
+        if isOnline { isOnline = false }
+        if health != nil { health = nil }
+        wasBusyExternally = false
+
+        offlineScanCounter += 1
+        var candidates = [8082, 8084, 8083, 8081].filter { $0 != curPort }
+        if offlineScanCounter % 4 == 1 {
+            let discovered = await Task.detached(priority: .utility) {
+                BaremetalViewModel.discoverListeningBaremetalPorts()
+            }.value
+            guard gen == pollGeneration, !isTransitioning else { return }
+            for dp in discovered where dp != curPort && !candidates.contains(dp) {
+                candidates.append(dp)
+            }
+        }
+        for cp in candidates {
+            let (found, _) = await probeMusicHealth(port: cp, timeout: 0.45)
+            guard gen == pollGeneration, !isTransitioning else { return }
+            if let fd = found {
+                await applyMusicOnline(fd, onPort: cp)
+                return
+            }
+        }
+        if isAutoAttachedPort {
+            port = 8082
+            isAutoAttachedPort = false
         }
     }
 
+    nonisolated private static func stopPortBlocking(port: Int) {
+        let script = """
+        PIDS=$(lsof -ti tcp:\(port) -sTCP:LISTEN 2>/dev/null || true)
+        if [ -n "$PIDS" ]; then
+            echo "$PIDS" | xargs kill 2>/dev/null || true
+            for i in $(seq 1 25); do
+                sleep 0.1
+                [ -z "$(lsof -ti tcp:\(port) -sTCP:LISTEN 2>/dev/null)" ] && break
+            done
+            PIDS=$(lsof -ti tcp:\(port) -sTCP:LISTEN 2>/dev/null || true)
+            if [ -n "$PIDS" ]; then
+                echo "$PIDS" | xargs kill -9 2>/dev/null || true
+                sleep 0.3
+            fi
+        fi
+        """
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        p.arguments = ["-c", script]
+        try? p.run()
+        p.waitUntilExit()
+    }
+
     func startMusicServer() {
+        guard !isTransitioning else { return }
         guard !modelPath.isEmpty else {
             serverNote = "ACE-Music-V1-Flash weights not found in ~/.mlx-serve/models/ACE-Music/"
             return
@@ -621,52 +758,92 @@ final class MusicStudioViewModel: ObservableObject {
             serverNote = "baremetal binary missing — run make first"
             return
         }
-        stopMusicServer(silent: true)
-        serverNote = "Starting ACE-Music engine on :\(port)..."
-
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: binaryPath)
-        proc.currentDirectoryURL = URL(fileURLWithPath: BaremetalViewModel.projectRoot)
-        proc.arguments = [
-            "--model", modelPath,
-            "--serve",
-            "--host", "127.0.0.1",
-            "--port", "\(port)",
-            "--ctx", "16384",
-            "--keep-alive", "300"
-        ]
-        FileManager.default.createFile(atPath: logPath, contents: nil)
-        if let fh = FileHandle(forWritingAtPath: logPath) {
-            proc.standardOutput = fh
-            proc.standardError = fh
-        }
-        do {
-            try proc.run()
-            musicProcess = proc
-            Task {
-                try? await Task.sleep(nanoseconds: 700_000_000)
-                await pollHealth()
-            }
-        } catch {
-            serverNote = "Launch failed: \(error.localizedDescription)"
-        }
-    }
-
-    func stopMusicServer(silent: Bool = false) {
         if let p = musicProcess, p.isRunning {
             p.terminate()
             musicProcess = nil
         }
-        // Also terminate any baremetal process listening on our music port
-        let killTask = Process()
-        killTask.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-        killTask.arguments = ["-f", "baremetal.*--port \(port)"]
-        try? killTask.run()
-        killTask.waitUntilExit()
 
+        let pPort = port
+        let bin = binaryPath
+        let root = BaremetalViewModel.projectRoot
+        let mPath = modelPath
+        let lp = logPath
+
+        pollGeneration &+= 1
+        isTransitioning = true
+        transitionLabel = "Starting ACE-Music on :\(pPort)..."
+        serverNote = transitionLabel
         isOnline = false
         health = nil
-        if !silent { serverNote = "ACE-Music server stopped (RAM freed)" }
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            Self.stopPortBlocking(port: pPort)
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: bin)
+            proc.currentDirectoryURL = URL(fileURLWithPath: root)
+            proc.arguments = [
+                "--model", mPath,
+                "--serve",
+                "--host", "127.0.0.1",
+                "--port", "\(pPort)",
+                "--ctx", "16384",
+                "--keep-alive", "300"
+            ]
+            FileManager.default.createFile(atPath: lp, contents: nil)
+            if let fh = FileHandle(forWritingAtPath: lp) {
+                fh.truncateFile(atOffset: 0)
+                proc.standardOutput = fh
+                proc.standardError = fh
+            }
+            do {
+                try proc.run()
+                await MainActor.run {
+                    self?.musicProcess = proc
+                    self?.serverNote = "Starting ACE-Music engine on :\(pPort)..."
+                }
+            } catch {
+                await MainActor.run {
+                    self?.serverNote = "Launch failed: \(error.localizedDescription)"
+                }
+            }
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            await MainActor.run {
+                self?.isTransitioning = false
+                self?.transitionLabel = ""
+                self?.pollGeneration &+= 1
+            }
+            await self?.pollHealth()
+        }
+    }
+
+    func stopMusicServer(silent: Bool = false) {
+        guard !isTransitioning else { return }
+        if let p = musicProcess, p.isRunning {
+            p.terminate()
+            musicProcess = nil
+        }
+        let pPort = port
+        pollGeneration &+= 1
+        isTransitioning = true
+        transitionLabel = "Stopping :\(pPort)..."
+        isOnline = false
+        health = nil
+        if !silent { serverNote = "Stopping ACE-Music server..." }
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            Self.stopPortBlocking(port: pPort)
+            await MainActor.run {
+                self?.isOnline = false
+                self?.health = nil
+                self?.isTransitioning = false
+                self?.transitionLabel = ""
+                self?.pollGeneration &+= 1
+                if !silent { self?.serverNote = "ACE-Music server stopped (RAM freed)" }
+            }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            await self?.pollHealth()
+        }
     }
 
     // MARK: - Presets & Helpers
@@ -977,7 +1154,9 @@ final class MusicStudioViewModel: ObservableObject {
             return
         }
         do {
-            let (data, _) = try await URLSession.shared.data(from: url)
+            var req = URLRequest(url: url)
+            req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            let (data, _) = try await httpSession.data(for: req)
             let resp = try JSONDecoder().decode(MusicLibraryResponse.self, from: data)
             tracks = resp.tracks
         } catch {

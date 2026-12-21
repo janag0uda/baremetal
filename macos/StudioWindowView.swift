@@ -157,8 +157,11 @@ struct StudioWindowView: View {
             // Live Dual Engine Controls
             engineStatusPill(
                 label: "LLM :\(llmVM.port)",
+                sublabel: llmVM.isOnline ? (llmVM.health?.arch_label ?? llmVM.health?.model) : nil,
                 online: llmVM.isOnline,
-                status: llmVM.health?.status ?? "off",
+                transitioning: llmVM.isTransitioning,
+                busy: llmVM.health?.busy == true,
+                status: llmVM.isTransitioning ? "wait" : (llmVM.health?.status ?? "off"),
                 accent: BMTheme.accent
             ) {
                 if llmVM.isOnline { llmVM.stopServer() } else { llmVM.startOrSwitchServer() }
@@ -166,8 +169,11 @@ struct StudioWindowView: View {
 
             engineStatusPill(
                 label: "ACE-Music :\(musicVM.port)",
+                sublabel: nil,
                 online: musicVM.isOnline,
-                status: musicVM.health?.status ?? "off",
+                transitioning: musicVM.isTransitioning,
+                busy: musicVM.isGenerating || musicVM.health?.busy == true,
+                status: musicVM.isTransitioning ? "wait" : (musicVM.health?.status ?? "off"),
                 accent: Color(red: 1.0, green: 0.48, blue: 0.22)
             ) {
                 if musicVM.isOnline { musicVM.stopMusicServer() } else { musicVM.startMusicServer() }
@@ -197,26 +203,39 @@ struct StudioWindowView: View {
         .buttonStyle(.plain)
     }
 
-    private func engineStatusPill(label: String, online: Bool, status: String, accent: Color, toggle: @escaping () -> Void) -> some View {
-        Button(action: toggle) {
+    private func engineStatusPill(label: String, sublabel: String?, online: Bool, transitioning: Bool, busy: Bool, status: String, accent: Color, toggle: @escaping () -> Void) -> some View {
+        let dotColor: Color = transitioning ? BMTheme.amber :
+            (!online ? BMTheme.textMuted.opacity(0.5) :
+                (busy ? BMTheme.cyan : (status == "ready" ? BMTheme.green : (status == "error" ? BMTheme.red : BMTheme.amber))))
+        let badge: String = transitioning ? "WAIT" : (!online ? "START" : (busy ? "BUSY" : status.uppercased()))
+        return Button(action: toggle) {
             HStack(spacing: 6) {
-                Circle()
-                    .fill(online ? (status == "ready" ? BMTheme.green : BMTheme.amber) : BMTheme.textMuted.opacity(0.5))
-                    .frame(width: 7, height: 7)
+                if transitioning || (online && (status == "loading" || status == "warming")) {
+                    ProgressView().controlSize(.mini).scaleEffect(0.65).frame(width: 8, height: 8)
+                } else {
+                    Circle().fill(dotColor).frame(width: 7, height: 7)
+                }
                 Text(label)
                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                     .foregroundColor(BMTheme.textPrimary)
-                Text(online ? status.uppercased() : "START")
+                if let sub = sublabel, !sub.isEmpty {
+                    Text(sub)
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundColor(BMTheme.textMuted)
+                        .lineLimit(1)
+                }
+                Text(badge)
                     .font(.system(size: 9, weight: .bold, design: .monospaced))
-                    .foregroundColor(online ? accent : BMTheme.green)
+                    .foregroundColor(online || transitioning ? accent : BMTheme.green)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5.5)
             .background(Color.white.opacity(0.06))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(online ? accent.opacity(0.45) : BMTheme.border, lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke((online || transitioning) ? accent.opacity(0.45) : BMTheme.border, lineWidth: 1))
             .cornerRadius(8)
         }
         .buttonStyle(.plain)
+        .disabled(transitioning)
         .help(online ? "Click to stop \(label)" : "Click to start \(label)")
     }
 }
@@ -261,14 +280,18 @@ struct MusicStudioWorkspace: View {
     private var composerColumn: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                // Server Banner if offline
-                if !vm.isOnline {
+                // 3-State Reactive ACE-Music Engine Banner
+                if !vm.isOnline || vm.isTransitioning {
                     HStack(spacing: 10) {
-                        Image(systemName: "bolt.horizontal.circle.fill")
-                            .font(.system(size: 16))
-                            .foregroundColor(Color(red: 1.0, green: 0.48, blue: 0.22))
+                        if vm.isTransitioning {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "bolt.horizontal.circle.fill")
+                                .font(.system(size: 16))
+                                .foregroundColor(Color(red: 1.0, green: 0.48, blue: 0.22))
+                        }
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("ACE-Music-V1-Flash Engine Offline")
+                            Text(vm.isTransitioning ? vm.transitionLabel : "ACE-Music-V1-Flash Engine Offline")
                                 .font(.system(size: 11.5, weight: .bold))
                                 .foregroundColor(BMTheme.textPrimary)
                             Text(vm.serverNote.isEmpty ? "Runs natively on Metal 3.0 (~8.3 GB RAM, port :\(vm.port)) alongside your LLM." : vm.serverNote)
@@ -286,11 +309,60 @@ struct MusicStudioWorkspace: View {
                                 .cornerRadius(7)
                         }
                         .buttonStyle(.plain)
+                        .disabled(vm.isTransitioning)
                     }
                     .padding(11)
                     .background(Color(red: 1.0, green: 0.48, blue: 0.22).opacity(0.11))
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(red: 1.0, green: 0.48, blue: 0.22).opacity(0.35), lineWidth: 1))
                     .cornerRadius(10)
+                } else if vm.health?.status == "loading" || vm.health?.status == "warming" {
+                    HStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("ACE-Music-V1-Flash \((vm.health?.status ?? "loading").uppercased()) on :\(vm.port)")
+                                .font(.system(size: 11.5, weight: .bold))
+                                .foregroundColor(BMTheme.amber)
+                            Text(vm.health?.stage ?? "Mapping safetensors & compiling Metal 3.0 kernels...")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundColor(BMTheme.textMuted)
+                                .lineLimit(2)
+                        }
+                        Spacer()
+                    }
+                    .padding(11)
+                    .background(BMTheme.amber.opacity(0.10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(BMTheme.amber.opacity(0.35), lineWidth: 1))
+                    .cornerRadius(10)
+                } else {
+                    HStack(spacing: 8) {
+                        Circle().fill((vm.isGenerating || vm.health?.busy == true) ? BMTheme.cyan : BMTheme.green).frame(width: 7, height: 7)
+                        Text("ACE-Music-V1-Flash \((vm.isGenerating || vm.health?.busy == true) ? "GENERATING" : "READY")")
+                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(BMTheme.textPrimary)
+                        Text(String(format: "· %.1f GB · %@ · :%d",
+                                    vm.health?.core_gb ?? 0,
+                                    (vm.health?.residency_active == true) ? "RESIDENT" : "IDLE",
+                                    vm.port))
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundColor(BMTheme.textMuted)
+                        Spacer()
+                        Button(action: { vm.stopMusicServer() }) {
+                            Text("Stop")
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                .foregroundColor(BMTheme.red)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(BMTheme.red.opacity(0.14))
+                                .cornerRadius(5)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(vm.isTransitioning)
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7.5)
+                    .background(BMTheme.green.opacity(0.08))
+                    .overlay(RoundedRectangle(cornerRadius: 9).stroke(BMTheme.green.opacity(0.28), lineWidth: 1))
+                    .cornerRadius(9)
                 }
 
                 // Airah Blueprints Strip
@@ -848,6 +920,18 @@ struct MusicStudioWorkspace: View {
     private var libraryListView: some View {
         ScrollView {
             VStack(spacing: 8) {
+                HStack {
+                    Text("\(vm.tracks.count) TRACKS")
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(BMTheme.textMuted)
+                    Spacer()
+                    Button(action: { Task { await vm.refreshLibrary() } }) {
+                        Label("Refresh", systemImage: "arrow.clockwise")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(BMTheme.accent)
+                    }
+                    .buttonStyle(.plain)
+                }
                 if vm.tracks.isEmpty {
                     VStack(spacing: 8) {
                         Image(systemName: "music.note.house")
@@ -1278,9 +1362,12 @@ struct LLMDashboardWorkspace: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            // Left Pane: Model Switcher, Server Controls & Live Telemetry
+            // Left Pane: Live Engine Card, Telemetry & Model Switcher
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    // Live Engine Status Card (truth source — always distinct from switcher Picker!)
+                    liveEngineStatusCard
+
                     // Telemetry Grid
                     HStack(spacing: 10) {
                         bigMetric("DECODE", value: fmtRate(vm.health?.last_metrics?.decode_tok_s), unit: "tok/s", color: BMTheme.green)
@@ -1313,10 +1400,20 @@ struct LLMDashboardWorkspace: View {
                     // Model Switcher & Server Settings
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text("LLM MODEL SWITCHER (:\(vm.port))")
+                            Text("MODEL SWITCHER & SETTINGS (:\(vm.port))")
                                 .font(.system(size: 10, weight: .bold, design: .monospaced))
                                 .foregroundColor(BMTheme.textMuted)
                             Spacer()
+                            if vm.isOnline {
+                                let pending = vm.hasPendingChanges
+                                Text(pending ? "PENDING CHANGES" : "MATCHES LIVE")
+                                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                    .foregroundColor(pending ? BMTheme.amber : BMTheme.green)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background((pending ? BMTheme.amber : BMTheme.green).opacity(0.14))
+                                    .cornerRadius(4)
+                            }
                             Button(action: { vm.scanModels() }) {
                                 Label("Rescan", systemImage: "arrow.clockwise")
                                     .font(.system(size: 10, weight: .semibold))
@@ -1327,16 +1424,21 @@ struct LLMDashboardWorkspace: View {
 
                         Picker("Model", selection: $vm.selectedModelPath) {
                             ForEach(vm.models) { m in
-                                Text("\(m.name)  [\(m.archLabel) · \(String(format: "%.0f", m.sizeGB)) GB]")
+                                let isLive = (vm.health?.model_path.map(BaremetalViewModel.canonicalPath) == m.id)
+                                Text("\(isLive ? "● " : "")\(m.name)  [\(m.archLabel) · \(String(format: "%.0f", m.sizeGB)) GB]")
                                     .tag(m.id)
                             }
                         }
                         .labelsHidden()
+                        .onChange(of: vm.selectedModelPath) { _, newPath in
+                            vm.applyArchDefaultsIfSwitched(to: newPath)
+                        }
 
                         HStack(spacing: 12) {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text("Context Window").font(.system(size: 10)).foregroundColor(BMTheme.textMuted)
                                 Picker("", selection: $vm.maxCtx) {
+                                    Text("16K").tag(16384)
                                     Text("32K").tag(32768)
                                     Text("64K").tag(65536)
                                     Text("128K").tag(131072)
@@ -1344,7 +1446,8 @@ struct LLMDashboardWorkspace: View {
                                 .pickerStyle(.segmented)
                                 .controlSize(.small)
                             }
-                            if vm.models.first(where: { $0.id == vm.selectedModelPath })?.arch == "qwen4_exp" {
+                            let selArch = vm.models.first(where: { $0.id == vm.selectedModelPath })?.arch ?? ""
+                            if selArch == "qwen4_exp" {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text("MTP Depth").font(.system(size: 10)).foregroundColor(BMTheme.textMuted)
                                     Picker("", selection: $vm.mtpK) {
@@ -1353,7 +1456,25 @@ struct LLMDashboardWorkspace: View {
                                     .pickerStyle(.segmented)
                                     .controlSize(.small)
                                 }
-                            } else if vm.models.first(where: { $0.id == vm.selectedModelPath })?.arch == "qwen4_moe" {
+                            } else if selArch == "nemochonk" {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("MTP Depth").font(.system(size: 10)).foregroundColor(BMTheme.textMuted)
+                                    Picker("", selection: $vm.mtpK) {
+                                        Text("0").tag(0); Text("1").tag(1); Text("2").tag(2); Text("3").tag(3)
+                                    }
+                                    .pickerStyle(.segmented)
+                                    .controlSize(.small)
+                                }
+                            } else if selArch == "muse_glimmer" {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("DFlash 2 Block").font(.system(size: 10)).foregroundColor(BMTheme.textMuted)
+                                    Picker("", selection: $vm.dflashBlock) {
+                                        Text("Off").tag(0); Text("B=8").tag(8); Text("B=16").tag(16)
+                                    }
+                                    .pickerStyle(.segmented)
+                                    .controlSize(.small)
+                                }
+                            } else if selArch == "qwen4_moe" {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Toggle("PLE RAM", isOn: $vm.pleRam).controlSize(.small)
                                     Toggle("KV Int8", isOn: $vm.kvInt8).controlSize(.small)
@@ -1371,15 +1492,23 @@ struct LLMDashboardWorkspace: View {
 
                         HStack(spacing: 8) {
                             Button(action: { vm.startOrSwitchServer() }) {
-                                Label(vm.isOnline ? "Apply / Switch Model" : "Start LLM Server", systemImage: "play.fill")
-                                    .font(.system(size: 11.5, weight: .bold))
-                                    .foregroundColor(.black)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 8)
-                                    .background(BMTheme.accent)
-                                    .cornerRadius(8)
+                                HStack(spacing: 6) {
+                                    if vm.isTransitioning {
+                                        ProgressView().controlSize(.mini)
+                                    } else {
+                                        Image(systemName: "play.fill")
+                                    }
+                                    Text(vm.isTransitioning ? vm.transitionLabel : (vm.isOnline ? "Apply / Switch Model" : "Start LLM Server"))
+                                }
+                                .font(.system(size: 11.5, weight: .bold))
+                                .foregroundColor(.black)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(BMTheme.accent.opacity(vm.isTransitioning ? 0.6 : 1.0))
+                                .cornerRadius(8)
                             }
                             .buttonStyle(.plain)
+                            .disabled(vm.isTransitioning)
 
                             if vm.isOnline {
                                 Button(action: { vm.stopServer() }) {
@@ -1392,6 +1521,7 @@ struct LLMDashboardWorkspace: View {
                                         .cornerRadius(8)
                                 }
                                 .buttonStyle(.plain)
+                                .disabled(vm.isTransitioning)
                             }
                         }
 
@@ -1426,9 +1556,15 @@ struct LLMDashboardWorkspace: View {
                         .foregroundColor(BMTheme.textMuted)
                     Spacer()
                     if let h = vm.health {
-                        Text("\(h.arch_label ?? h.arch ?? "") · \(h.spec_mode ?? "")")
+                        Text("\(h.model ?? "") · \(h.arch_label ?? h.arch ?? "") · \(h.spec_mode ?? "")")
                             .font(.system(size: 10, weight: .semibold, design: .monospaced))
                             .foregroundColor(BMTheme.accent)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    } else {
+                        Text("OFFLINE")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundColor(BMTheme.textMuted)
                     }
                 }
 
@@ -1463,16 +1599,117 @@ struct LLMDashboardWorkspace: View {
                                 .font(.system(size: 12, weight: .bold))
                                 .foregroundColor(.black)
                                 .frame(width: 78, height: 34)
-                                .background(vm.isOnline ? BMTheme.accent : BMTheme.textMuted.opacity(0.4))
+                                .background(vm.isReady ? BMTheme.accent : BMTheme.textMuted.opacity(0.4))
                                 .cornerRadius(8)
                         }
                     }
                     .buttonStyle(.plain)
-                    .disabled(!vm.isOnline || vm.quickBusy)
+                    .disabled(!vm.isReady || vm.quickBusy)
                 }
             }
             .padding(18)
         }
+    }
+
+    private var liveEngineStatusCard: some View {
+        let badge: String = {
+            if vm.isTransitioning { return vm.transitionLabel.hasPrefix("Stopping") ? "STOPPING" : "SWITCHING" }
+            guard vm.isOnline, let h = vm.health else { return "OFFLINE" }
+            if h.busy == true { return "BUSY" }
+            return h.status.uppercased()
+        }()
+        let badgeColor: Color = {
+            if vm.isTransitioning { return BMTheme.amber }
+            guard vm.isOnline, let h = vm.health else { return BMTheme.textMuted }
+            if h.busy == true { return BMTheme.cyan }
+            switch h.status {
+            case "ready": return BMTheme.green
+            case "loading", "warming": return BMTheme.amber
+            default: return BMTheme.red
+            }
+        }()
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                Text("LIVE ENGINE STATE")
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .foregroundColor(BMTheme.textMuted)
+                Spacer()
+                Button(action: { Task { await vm.refreshNow() } }) {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundColor(BMTheme.accent)
+                }
+                .buttonStyle(.plain)
+                HStack(spacing: 5) {
+                    if vm.isTransitioning || vm.health?.busy == true || vm.health?.status == "loading" || vm.health?.status == "warming" {
+                        ProgressView().controlSize(.mini).scaleEffect(0.65).frame(width: 9, height: 9)
+                    } else {
+                        Circle().fill(badgeColor).frame(width: 7, height: 7)
+                    }
+                    Text(badge)
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(badgeColor)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(badgeColor.opacity(0.14))
+                .cornerRadius(99)
+            }
+
+            Text(vm.health?.model ?? (vm.isTransitioning ? vm.transitionLabel : "No Model Loaded"))
+                .font(.system(size: 14, weight: .bold, design: .monospaced))
+                .foregroundColor(BMTheme.textPrimary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            if let h = vm.health {
+                if (h.status == "loading" || h.status == "warming" || h.status == "error"),
+                   let st = h.stage, !st.isEmpty {
+                    Text(st)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(h.status == "error" ? BMTheme.red : BMTheme.amber)
+                        .lineLimit(2)
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        statusPill("PORT :\(vm.port)", BMTheme.textMuted)
+                        if let arch = h.arch_label ?? h.arch { statusPill(arch, BMTheme.cyan) }
+                        if let cg = h.core_gb, cg > 0 { statusPill(String(format: "CORE %.1fG", cg), BMTheme.textMuted) }
+                        if let cx = h.max_ctx, cx > 0 { statusPill("CTX \(cx / 1024)K", BMTheme.textMuted) }
+                        if let sp = h.spec_mode, !sp.isEmpty { statusPill("SPEC \(sp.uppercased())", BMTheme.accent) }
+                        if h.residency_active == true {
+                            statusPill(String(format: "RESIDENT %.1fG", h.residency_gb ?? h.core_gb ?? 0), BMTheme.green)
+                        } else if h.status == "ready" {
+                            statusPill("IDLE (RAM FREE)", BMTheme.textMuted)
+                        }
+                        if let lm = h.load_ms, lm > 0 { statusPill(String(format: "LOAD %.1fs", lm / 1000.0), BMTheme.textMuted) }
+                    }
+                }
+            } else if vm.isTransitioning {
+                Text(vm.transitionLabel)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundColor(BMTheme.amber)
+            } else {
+                Text(vm.statusNote.isEmpty ? "No baremetal LLM server responding. Select a model below and click Start LLM Server." : vm.statusNote)
+                    .font(.system(size: 10.5))
+                    .foregroundColor(BMTheme.textMuted)
+            }
+        }
+        .padding(13)
+        .background(BMTheme.card)
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(badgeColor.opacity(vm.isOnline || vm.isTransitioning ? 0.35 : 0.0), lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(BMTheme.border, lineWidth: 1))
+        .cornerRadius(10)
+    }
+
+    private func statusPill(_ text: String, _ color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+            .foregroundColor(color)
+            .padding(.horizontal, 6.5)
+            .padding(.vertical, 3)
+            .background(color.opacity(0.14))
+            .cornerRadius(4)
     }
 
     private func fmtRate(_ v: Double?) -> String {

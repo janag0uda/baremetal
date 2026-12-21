@@ -483,6 +483,7 @@ class HttpServer {
         std::ostringstream oss;
         oss << "HTTP/1.1 " << code << " " << status_text << "\r\n"
             << cors_headers()
+            << "Cache-Control: no-store\r\n"
             << "Content-Type: application/json; charset=utf-8\r\n"
             << "Content-Length: " << body.size() << "\r\n"
             << "Connection: close\r\n\r\n"
@@ -874,6 +875,7 @@ class HttpServer {
                  "{\"status\":\"%s\",\"stage\":\"%s\",\"busy\":%s,\"engine\":\"baremetal\","
                  "\"arch\":\"%s\",\"arch_label\":\"%s\",\"spec_mode\":\"%s\",\"supports_vision\":%s,"
                  "\"model\":\"%s\",\"model_path\":\"%s\",\"core_gb\":%.2f,\"max_ctx\":%d,"
+                 "\"port\":%d,\"ple_ram\":%s,\"kv_int8\":%s,\"mtp_k\":%d,"
                  "\"residency_active\":%s,\"residency_gb\":%.2f,\"prefill_bound_ms\":%d,"
                  "\"load_ms\":%.0f,\"warm_ms\":%.0f,"
                  "\"aux_hits\":%llu,\"aux_misses\":%llu,"
@@ -883,6 +885,8 @@ class HttpServer {
                  live_info.supports_vision ? "true" : "false",
                  json_escape(model_name_).c_str(), json_escape(cfg_.load.model_dir).c_str(),
                  core_gb, cfg_.load.max_ctx,
+                 cfg_.port, cfg_.load.ple_ram ? "true" : "false",
+                 cfg_.load.kv_int8 ? "true" : "false", cfg_.load.mtp_k,
                  res_act ? "true" : "false", res_gb, cfg_.load.prefill_bound_ms,
                  lms, wms,
                  (unsigned long long)ah, (unsigned long long)am,
