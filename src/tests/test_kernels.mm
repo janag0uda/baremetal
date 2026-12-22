@@ -2341,6 +2341,57 @@ int main() {
                     printf("[%s] %-36s max_err=%.2e\n", ok ? "PASS" : "FAIL", "MuseGlimmer GQA Split-KV (32Q/2KV)", max_err);
                     if (!ok) ++fails;
                 }
+                // 12. Tiled Hardware AMX FlashAttention-2 Prefill GQA (Full + SWA ring parity vs mg_gqa_attn_gated)
+                {
+                    const uint32_t M = 53, n_q = 32, n_kv = 2, HD = 128, pos0 = 200, cap = 320;
+                    std::vector<float> q_rot((size_t)M * n_q * HD), g_raw((size_t)M * n_q * HD);
+                    std::vector<__fp16> kv_k((size_t)n_kv * cap * HD), kv_v((size_t)n_kv * cap * HD);
+                    for (auto& v : q_rot) v = ud(rng) * 0.6f;
+                    for (auto& v : g_raw) v = ud(rng);
+                    for (auto& v : kv_k) v = (__fp16)(ud(rng) * 0.6f);
+                    for (auto& v : kv_v) v = (__fp16)(ud(rng) * 0.5f);
+
+                    id<MTLBuffer> bqr = to_buf(q_rot.data(), q_rot.size() * 4);
+                    id<MTLBuffer> bg  = to_buf(g_raw.data(), g_raw.size() * 4);
+                    id<MTLBuffer> bkk = to_buf(kv_k.data(), kv_k.size() * 2);
+                    id<MTLBuffer> bkv = to_buf(kv_v.data(), kv_v.size() * 2);
+                    id<MTLBuffer> bo_ref = to_buf(nullptr, (size_t)M * n_q * HD * 2);
+                    id<MTLBuffer> bo_amx = to_buf(nullptr, (size_t)M * n_q * HD * 2);
+
+                    double worst_err = 0.0;
+                    for (uint32_t mode = 0; mode < 2u; ++mode) {
+                        uint32_t win = (mode == 0u) ? 0u : 128u;
+                        uint32_t use_ring = mode;
+                        id<MTLCommandBuffer> cb = [queue commandBuffer];
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                        [enc setComputePipelineState:mg_pso("mg_gqa_attn_gated")];
+                        [enc setBuffer:bqr offset:0 atIndex:0]; [enc setBuffer:bg offset:0 atIndex:1];
+                        [enc setBuffer:bkk offset:0 atIndex:2]; [enc setBuffer:bkv offset:0 atIndex:3];
+                        [enc setBuffer:bo_ref offset:0 atIndex:4]; [enc setBytes:&pos0 length:4 atIndex:5];
+                        [enc setBytes:&win length:4 atIndex:6]; [enc setBytes:&cap length:4 atIndex:7];
+                        [enc setBytes:&use_ring length:4 atIndex:8]; [enc setBytes:&n_q length:4 atIndex:9];
+                        [enc setBytes:&n_kv length:4 atIndex:10];
+                        [enc dispatchThreadgroups:MTLSizeMake(n_q, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                        [enc setComputePipelineState:mg_pso("mg_gqa_prefill_amx")];
+                        [enc setBuffer:bqr offset:0 atIndex:0]; [enc setBuffer:bg offset:0 atIndex:1];
+                        [enc setBuffer:bkk offset:0 atIndex:2]; [enc setBuffer:bkv offset:0 atIndex:3];
+                        [enc setBuffer:bo_amx offset:0 atIndex:4]; [enc setBytes:&pos0 length:4 atIndex:5];
+                        [enc setBytes:&win length:4 atIndex:6]; [enc setBytes:&cap length:4 atIndex:7];
+                        [enc setBytes:&use_ring length:4 atIndex:8]; [enc setBytes:&n_q length:4 atIndex:9];
+                        [enc setBytes:&n_kv length:4 atIndex:10]; [enc setBytes:&M length:4 atIndex:11];
+                        [enc dispatchThreadgroups:MTLSizeMake(n_q, (M + 15u) >> 4, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+
+                        const __fp16* r_out = (const __fp16*)[bo_ref contents];
+                        const __fp16* a_out = (const __fp16*)[bo_amx contents];
+                        for (size_t i = 0; i < (size_t)M * n_q * HD; ++i)
+                            worst_err = std::max(worst_err, std::fabs((double)(float)a_out[i] - (double)(float)r_out[i]));
+                    }
+                    bool ok = worst_err < 2e-3;
+                    printf("[%s] %-36s max_err=%.2e\n", ok ? "PASS" : "FAIL", "MuseGlimmer Prefill AMX FA2 (Full+SWA)", worst_err);
+                    if (!ok) ++fails;
+                }
             }
         }
     }

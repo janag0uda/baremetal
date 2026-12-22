@@ -1381,6 +1381,202 @@ kernel void mg_gqa_splitkv_reduce(
 }
 
 // ----------------------------------------------------------------------------
+// 7c. Tiled Hardware AMX FlashAttention-2 Prefill GQA Attention (M >= 32, D=128)
+//     Grid: (n_q, ceil(M / 16), 1) x 64 threads (2 SGs x 8 Q rows = 16 Q rows/TG)
+//     15 KB total threadgroup memory (sQ 4KB + union{sKV, sO} 8KB + sS 2KB + sP 1KB)
+//     Lazy register-resident O rescaling + exact causal & sliding-window + sigmoid gate!
+// ----------------------------------------------------------------------------
+kernel void mg_gqa_prefill_amx(
+    device const float* q_in     [[buffer(0)]], // [M, n_q * 128]
+    device const float* gate_in  [[buffer(1)]], // [M, n_q * 128]
+    device const half*  kv_k     [[buffer(2)]], // [n_kv, cap, 128]
+    device const half*  kv_v     [[buffer(3)]], // [n_kv, cap, 128]
+    device half*        out_h    [[buffer(4)]], // [M, n_q * 128]
+    constant uint&      pos0     [[buffer(5)]],
+    constant uint&      window   [[buffer(6)]],
+    constant uint&      cap      [[buffer(7)]],
+    constant uint&      use_ring [[buffer(8)]],
+    constant uint&      n_q      [[buffer(9)]],
+    constant uint&      n_kv     [[buffer(10)]],
+    constant uint&      M        [[buffer(11)]],
+    uint2 tg_id                  [[threadgroup_position_in_grid]], // (n_q, ceil(M/16))
+    uint tid                     [[thread_index_in_threadgroup]],  // 0..63
+    uint sg_id                   [[simdgroup_index_in_threadgroup]], // 0..1
+    uint lid                     [[thread_index_in_simdgroup]])      // 0..31
+{
+    uint qh = tg_id.x;
+    uint m_base = tg_id.y * 16u;
+    if (m_base >= M) return;
+    uint m_cnt = min(16u, M - m_base);
+    uint gqa_ratio = n_q / n_kv;
+    uint kvh = qh / gqa_ratio;
+    uint q_dim = n_q * 128u;
+
+    uint first_q_pos = pos0 + m_base;
+    uint last_q_pos  = pos0 + m_base + m_cnt - 1u;
+    uint k_min = (window > 0u && first_q_pos + 1u > window) ? (first_q_pos + 1u - window) : 0u;
+    uint k_max = last_q_pos + 1u;
+
+    constexpr float scale = 0.08838834764831845f; // 1 / sqrt(128)
+
+    threadgroup half sQ[16 * 128]; // 4 KB
+    threadgroup union {
+        half  sKV[32 * 128];       // 8 KB
+        float sO[16 * 128];        // 8 KB
+    } u;
+    threadgroup float sS[2][8 * 32]; // 2 KB
+    threadgroup half  sP[2][8 * 32]; // 1 KB
+
+    // Coalesced load of pre-scaled Q[16, 128] into sQ (64 threads -> 16 rows x 4 groups of 32)
+    {
+        uint qr = tid >> 2;          // 0..15
+        uint qc = (tid & 3u) * 32u;  // 0, 32, 64, 96
+        uint gm = min(m_base + qr, M - 1u);
+        device const float4* q_src = (device const float4*)(q_in + uint64_t(gm) * q_dim + qh * 128u + qc);
+        threadgroup half4*   q_dst = (threadgroup half4*)(sQ + qr * 128u + qc);
+        for (uint c = 0; c < 8u; ++c) {
+            q_dst[c] = half4(q_src[c] * scale);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 O[16];
+    for (uint j = 0; j < 16u; ++j) {
+        O[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    float m_sc[8];
+    float l_sm[8];
+    for (uint r = 0; r < 8u; ++r) {
+        m_sc[r] = -3.4e38f;
+        l_sm[r] = 0.0f;
+    }
+
+    uint64_t kv_base = uint64_t(kvh) * cap * 128u;
+    uint kv_r0 = tid >> 2;         // 0..15
+    uint kv_c  = (tid & 3u) * 32u; // 0, 32, 64, 96
+
+    for (uint k0 = k_min; k0 < k_max; k0 += 32u) {
+        // 1. Load K[32, 128] into u.sKV
+        for (uint h = 0; h < 2u; ++h) {
+            uint kr = kv_r0 + h * 16u;
+            uint kp = k0 + kr;
+            threadgroup half4* dst = (threadgroup half4*)(u.sKV + kr * 128u + kv_c);
+            if (kp < k_max) {
+                uint slot = use_ring ? (kp % cap) : kp;
+                device const half4* src = (device const half4*)(kv_k + kv_base + uint64_t(slot) * 128u + kv_c);
+                for (uint c = 0; c < 8u; ++c) dst[c] = src[c];
+            } else {
+                for (uint c = 0; c < 8u; ++c) dst[c] = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2. AMX S = Q[8, 128] @ K^T[128, 32]
+        simdgroup_float8x8 S[4];
+        for (uint j = 0; j < 4u; ++j) S[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (uint d = 0; d < 128u; d += 8u) {
+            simdgroup_half8x8 qm;
+            simdgroup_load(qm, sQ + (sg_id * 8u) * 128u + d, 128, ulong2(0), false);
+            for (uint j = 0; j < 4u; ++j) {
+                simdgroup_half8x8 km;
+                simdgroup_load(km, u.sKV + (j * 8u) * 128u + d, 128, ulong2(0), true);
+                simdgroup_multiply_accumulate(S[j], qm, km, S[j]);
+            }
+        }
+        for (uint j = 0; j < 4u; ++j) {
+            simdgroup_store(S[j], sS[sg_id] + j * 8u, 32);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 3. Causal + sliding-window mask & online softmax (1 thread per K col lid=0..31)
+        float alpha[8];
+        bool any_rescale = false;
+        uint kp_col = k0 + lid;
+        for (uint r = 0; r < 8u; ++r) {
+            uint gm = m_base + sg_id * 8u + r;
+            uint q_pos = pos0 + gm;
+            uint row_k_start = (window > 0u && q_pos + 1u > window) ? (q_pos + 1u - window) : 0u;
+            bool valid = (gm < M) && (kp_col >= row_k_start) && (kp_col <= q_pos);
+            float sc = valid ? sS[sg_id][r * 32u + lid] : -3.4e38f;
+            float rmax = simd_max(sc);
+            float old_m = m_sc[r];
+            float new_m = max(old_m, rmax);
+            float a = (old_m > -1e30f && new_m > old_m) ? exp(old_m - new_m) : 1.0f;
+            if (a < 0.999999f) any_rescale = true;
+            alpha[r] = a;
+            float p = (valid && new_m > -1e30f) ? exp(sc - new_m) : 0.0f;
+            float rsum = simd_sum(p);
+            m_sc[r] = new_m;
+            l_sm[r] = l_sm[r] * a + rsum;
+            sP[sg_id][r * 32u + lid] = half(p);
+        }
+
+        // Lazy register-resident O rescaling (only on rare tiles where m_sc grows)
+        if (any_rescale) {
+            for (uint j = 0; j < 16u; ++j) {
+                simdgroup_store(O[j], u.sO + (sg_id * 8u) * 128u + j * 8u, 128);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint r = 0; r < 8u; ++r) {
+                float a = alpha[r];
+                if (a < 0.999999f) {
+                    *(threadgroup float4*)(u.sO + (sg_id * 8u + r) * 128u + lid * 4u) *= a;
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint j = 0; j < 16u; ++j) {
+                simdgroup_load(O[j], u.sO + (sg_id * 8u) * 128u + j * 8u, 128, ulong2(0), false);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 4. Load V[32, 128] into u.sKV
+        for (uint h = 0; h < 2u; ++h) {
+            uint kr = kv_r0 + h * 16u;
+            uint kp = k0 + kr;
+            threadgroup half4* dst = (threadgroup half4*)(u.sKV + kr * 128u + kv_c);
+            if (kp < k_max) {
+                uint slot = use_ring ? (kp % cap) : kp;
+                device const half4* src = (device const half4*)(kv_v + kv_base + uint64_t(slot) * 128u + kv_c);
+                for (uint c = 0; c < 8u; ++c) dst[c] = src[c];
+            } else {
+                for (uint c = 0; c < 8u; ++c) dst[c] = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 5. AMX O += P[8, 32] @ V[32, 128]
+        for (uint kk = 0; kk < 32u; kk += 8u) {
+            simdgroup_half8x8 pm;
+            simdgroup_load(pm, sP[sg_id] + kk, 32, ulong2(0), false);
+            for (uint j = 0; j < 16u; ++j) {
+                simdgroup_half8x8 vm;
+                simdgroup_load(vm, u.sKV + kk * 128u + j * 8u, 128, ulong2(0), false);
+                simdgroup_multiply_accumulate(O[j], pm, vm, O[j]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Final normalize + fused sigmoid gate -> out_h
+    for (uint j = 0; j < 16u; ++j) {
+        simdgroup_store(O[j], u.sO + (sg_id * 8u) * 128u + j * 8u, 128);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = 0; r < 8u; ++r) {
+        uint gm = m_base + sg_id * 8u + r;
+        if (gm < M) {
+            float inv_l = (l_sm[r] > 0.0f) ? (1.0f / l_sm[r]) : 0.0f;
+            float4 ov = (*(threadgroup float4*)(u.sO + (sg_id * 8u + r) * 128u + lid * 4u)) * inv_l;
+            uint64_t out_off = uint64_t(gm) * q_dim + qh * 128u + lid * 4u;
+            float4 gv = *(device const float4*)(gate_in + out_off);
+            float4 sig = float4(fast_sigmoid(gv.x), fast_sigmoid(gv.y), fast_sigmoid(gv.z), fast_sigmoid(gv.w));
+            *(device half4*)(out_h + out_off) = half4(ov * sig);
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
 // 8. SwiGLU -> FP16
 // ----------------------------------------------------------------------------
 kernel void mg_swiglu_f16(

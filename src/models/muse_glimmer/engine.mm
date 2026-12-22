@@ -53,7 +53,7 @@ int32_t sample_from_logits(const float* logits, int V, const SamplingParams& sp,
         return best;
     }
     float max_l = -1e30f;
-    for (int i = 0; i < V; ++i) if (logits[i] > max_l) max_l = logits[i];
+    vDSP_maxv(logits, 1, &max_l, (vDSP_Length)V);
 
     float inv_t = 1.0f / std::max(sp.temperature, 1e-5f);
     std::vector<std::pair<float, int32_t>> cand;
@@ -138,6 +138,7 @@ class MuseGlimmerEngine final : public ModelEngine {
     id<MTLComputePipelineState> p_bf16_gemm_ = nil;
     id<MTLComputePipelineState> p_qk_rope_ = nil;
     id<MTLComputePipelineState> p_gqa_gated_ = nil;
+    id<MTLComputePipelineState> p_gqa_prefill_amx_ = nil;
     id<MTLComputePipelineState> p_gqa_skv1_ = nil;
     id<MTLComputePipelineState> p_gqa_skv1_gqa_ = nil;
     id<MTLComputePipelineState> p_gqa_skv2_ = nil;
@@ -391,13 +392,28 @@ class MuseGlimmerEngine final : public ModelEngine {
             mem_barrier(enc);
 
             uint32_t eff_k = use_ring ? std::min<uint32_t>(pos0 + M, win) : (pos0 + M);
-            // Only engage GQA-grouped Split-KV when context exceeds 2048 (Full layers > 2K):
-            // for eff_k <= 2048 (incl. all 39 SWA layers), 2 KV heads (<= 1 MB) fit in L2/SLC
-            // and single-pass mg_gqa_attn_gated avoids the 2nd kernel launch + register pressure.
+            // - Prefill (M >= 32): tiled hardware AMX FlashAttention-2 (15 KB smem, lazy O rescale)
+            // - Long Full decode (M <= 16, eff_k > 2048): 1024-TG Split-KV (hits 96 MB SLC, 16x fewer steps/SG)
+            // - Short/medium & SWA (<= 2048): single-pass mg_gqa_attn_gated
             bool use_splitkv = (!use_ring && M <= 16u && eff_k > 2048u);
-            if (use_splitkv) {
+            if (M >= 32u) {
+                [enc setComputePipelineState:p_gqa_prefill_amx_];
+                [enc setBuffer:buf_q_rot_ offset:0 atIndex:0];
+                [enc setBuffer:buf_g_raw_ offset:0 atIndex:1];
+                [enc setBuffer:kv_k_[(size_t)i] offset:0 atIndex:2];
+                [enc setBuffer:kv_v_[(size_t)i] offset:0 atIndex:3];
+                [enc setBuffer:buf_att_h_ offset:0 atIndex:4];
+                [enc setBytes:&pos0 length:4 atIndex:5];
+                [enc setBytes:&win length:4 atIndex:6];
+                [enc setBytes:&cap length:4 atIndex:7];
+                [enc setBytes:&use_ring length:4 atIndex:8];
+                [enc setBytes:&n_q length:4 atIndex:9];
+                [enc setBytes:&n_kv length:4 atIndex:10];
+                [enc setBytes:&M length:4 atIndex:11];
+                [enc dispatchThreadgroups:MTLSizeMake(n_q, (M + 15u) >> 4, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            } else if (use_splitkv) {
                 uint32_t nsp = std::clamp<uint32_t>(eff_k / 256u, 8u, SPLITKV_SPLITS);
-                [enc setComputePipelineState:p_gqa_skv1_gqa_];
+                [enc setComputePipelineState:p_gqa_skv1_];
                 [enc setBuffer:buf_q_rot_ offset:0 atIndex:0];
                 [enc setBuffer:kv_k_[(size_t)i] offset:0 atIndex:1];
                 [enc setBuffer:kv_v_[(size_t)i] offset:0 atIndex:2];
@@ -410,7 +426,7 @@ class MuseGlimmerEngine final : public ModelEngine {
                 [enc setBytes:&n_q length:4 atIndex:9];
                 [enc setBytes:&n_kv length:4 atIndex:10];
                 [enc setBytes:&nsp length:4 atIndex:11];
-                [enc dispatchThreadgroups:MTLSizeMake(n_kv, nsp, M) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(n_q, nsp, M) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 mem_barrier(enc);
 
                 [enc setComputePipelineState:p_gqa_skv2_];
@@ -951,6 +967,7 @@ public:
         p_bf16_gemm_     = make_pso("mg_bf16_gemm_smallm");
         p_qk_rope_       = make_pso("mg_qk_norm_rope_store");
         p_gqa_gated_     = make_pso("mg_gqa_attn_gated");
+        p_gqa_prefill_amx_ = make_pso("mg_gqa_prefill_amx");
         p_gqa_skv1_      = make_pso("mg_gqa_splitkv_stage1");
         p_gqa_skv1_gqa_  = make_pso("mg_gqa_splitkv_gqa_stage1");
         p_gqa_skv2_      = make_pso("mg_gqa_splitkv_reduce");
@@ -969,7 +986,7 @@ public:
         if (!p_embed_q8_ || !p_rmsnorm_ || !p_post_res_next_ || !p_qgemv_q8_ ||
             !p_qgemm_q8_8_ || !p_qgemm_q8_16_ ||
             !p_qgemm_q8_64_ || !p_qgemm_q4_16_ || !p_bf16_gemm_ ||
-            !p_qk_rope_ || !p_gqa_gated_ || !p_gqa_skv1_ || !p_gqa_skv1_gqa_ || !p_gqa_skv2_ ||
+            !p_qk_rope_ || !p_gqa_gated_ || !p_gqa_prefill_amx_ || !p_gqa_skv1_ || !p_gqa_skv1_gqa_ || !p_gqa_skv2_ ||
             !p_swiglu_ || !p_lm_m1_ || !p_lm_sm_ || !p_argmax_ || !p_topk1_ || !p_topk2_ ||
             !p_df_tap_ || !p_df_conv_prep_ || !p_df_conv_fin_ || !p_df_qk_rope_ || !p_df_attn_) {
             return false;
@@ -1127,6 +1144,7 @@ public:
         bool need_logits = (sampling.temperature > 0.0f);
 
         uint32_t pos = 0;
+        adaptive_batch_ = MAX_BATCH;
         while (pos < total) {
             uint32_t chunk = std::min<uint32_t>(total - pos, adaptive_batch_);
             bool is_last = (pos + chunk == total);
@@ -1150,8 +1168,8 @@ public:
                 [cb waitUntilCompleted];
             }
             double cms = now_ms() - c0;
-            if (prefill_bound_ms_ > 0 && cms > (double)prefill_bound_ms_ && adaptive_batch_ > 16u) {
-                adaptive_batch_ = std::max(16u, adaptive_batch_ >> 1);
+            if (prefill_bound_ms_ > 0 && cms > (double)prefill_bound_ms_ && adaptive_batch_ > 64u) {
+                adaptive_batch_ = std::max(64u, adaptive_batch_ >> 1);
             }
             pos += chunk;
         }
@@ -1374,6 +1392,7 @@ public:
         double ema_al = 3.5;
         int df_rounds_streak = 0;
         bool probing_after_bypass = false;
+        int bypass_burst_len = 64;
 
         while (st.generated_tokens < max_new_tokens && (int)seq_pos_ + (int)B + 1 < max_ctx_) {
             select_df_path(anchor, sampling, rng, draft_toks, cand_ids, q_probs);
@@ -1469,7 +1488,7 @@ public:
             if (stop_now) break;
 
             // Adaptive DFlash 2 bypass: if sampled acceptance falls below M=1 break-even (~2.2),
-            // commit current taps and run a fast 64-token raw M=1 burst before re-probing!
+            // commit current taps and run fast raw M=1 bursts with exponential probe backoff (64->128->256)!
             bool enter_bypass = false;
             if (!greedy) {
                 if (probing_after_bypass) {
@@ -1477,14 +1496,17 @@ public:
                         probing_after_bypass = false;
                         ema_al = 3.2;
                         df_rounds_streak = 0;
+                        bypass_burst_len = 64;
                     } else {
                         enter_bypass = true;
+                        bypass_burst_len = std::min(256, bypass_burst_len * 2);
                     }
                 } else {
-                    ema_al = 0.8 * ema_al + 0.2 * (double)n_emit;
+                    ema_al = 0.75 * ema_al + 0.25 * (double)n_emit;
                     df_rounds_streak++;
-                    if (df_rounds_streak >= 8 && ema_al < 2.20) {
+                    if (df_rounds_streak >= 4 && ema_al < 2.20) {
                         enter_bypass = true;
+                        bypass_burst_len = 64;
                     }
                 }
             }
@@ -1502,7 +1524,7 @@ public:
                 }
                 st.draft_ms += now_ms() - td0;
                 probing_after_bypass = true;
-                if (!run_raw_m1_burst(64)) break;
+                if (!run_raw_m1_burst(bypass_burst_len)) break;
                 continue;
             }
 
