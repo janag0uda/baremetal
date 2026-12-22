@@ -1260,6 +1260,94 @@ kernel void mg_gqa_splitkv_stage1(
     }
 }
 
+// ----------------------------------------------------------------------------
+// 7b-2. GQA-Grouped Split-KV Stage 1 (shares 1 KV load across all 16 Q heads!)
+//       Grid: (n_kv, n_splits, M) x 128 threads (4 SGs x up to 4 Q heads/SG)
+//       Cuts KV DRAM reads by 16x across both 39 SWA (2048) & 13 Full layers!
+//       Zero threadgroup memory, zero K-loop barriers; feeds mg_gqa_splitkv_reduce.
+// ----------------------------------------------------------------------------
+kernel void mg_gqa_splitkv_gqa_stage1(
+    device const float* q_in     [[buffer(0)]], // [M, n_q * 128]
+    device const half*  kv_k     [[buffer(1)]], // [n_kv, cap, 128]
+    device const half*  kv_v     [[buffer(2)]], // [n_kv, cap, 128]
+    device float*       part_o   [[buffer(3)]], // [M, n_q, n_splits, 128]
+    device float*       part_ml  [[buffer(4)]], // [M, n_q, n_splits, 2]
+    constant uint&      pos0     [[buffer(5)]],
+    constant uint&      window   [[buffer(6)]],
+    constant uint&      cap      [[buffer(7)]],
+    constant uint&      use_ring [[buffer(8)]],
+    constant uint&      n_q      [[buffer(9)]],
+    constant uint&      n_kv     [[buffer(10)]],
+    constant uint&      n_splits [[buffer(11)]],
+    uint3 tg_id                  [[threadgroup_position_in_grid]], // (n_kv, n_splits, M)
+    uint sg_id                   [[simdgroup_index_in_threadgroup]], // 0..3
+    uint lid                     [[thread_index_in_simdgroup]])      // 0..31
+{
+    uint kvh = tg_id.x, sp = tg_id.y, m = tg_id.z;
+    uint gqa_ratio = n_q / n_kv; // 16 for Muse-Glimmer (up to 16 supported)
+    uint q_per_sg = (gqa_ratio + 3u) >> 2;
+    uint qh_base = kvh * gqa_ratio + sg_id * q_per_sg;
+    uint q_dim = n_q * 128u;
+    uint q_pos = pos0 + m;
+    uint k_start_all = (window > 0u && q_pos + 1u > window) ? (q_pos + 1u - window) : 0u;
+    uint k_end_all = q_pos + 1u;
+    uint total_k = k_end_all - k_start_all;
+    uint chunk = (total_k + n_splits - 1u) / n_splits;
+    uint ks = k_start_all + sp * chunk;
+    uint ke = min(ks + chunk, k_end_all);
+
+    constexpr float scale = 0.08838834764831845f;
+    float4 q4[4];
+    float4 o4[4];
+    float  m_sc[4];
+    float  l_sm[4];
+    uint   qh_lim = (kvh + 1u) * gqa_ratio;
+
+    for (uint r = 0; r < 4u; ++r) {
+        uint qh = qh_base + r;
+        if (r < q_per_sg && qh < qh_lim) {
+            q4[r] = (*(device const float4*)(q_in + uint64_t(m) * q_dim + qh * 128u + lid * 4u)) * scale;
+        } else {
+            q4[r] = float4(0.0f);
+        }
+        o4[r] = float4(0.0f);
+        m_sc[r] = -3.4e38f;
+        l_sm[r] = 0.0f;
+    }
+
+    uint64_t kv_base = uint64_t(kvh) * cap * 128u;
+    for (uint kp = ks; kp < ke; ++kp) {
+        uint slot = use_ring ? (kp % cap) : kp;
+        uint64_t off = kv_base + uint64_t(slot) * 128u + lid * 4u;
+        float4 k4 = float4(*(device const half4*)(kv_k + off));
+        float4 v4 = float4(*(device const half4*)(kv_v + off));
+        for (uint r = 0; r < q_per_sg; ++r) {
+            uint qh = qh_base + r;
+            if (qh < qh_lim) {
+                float score = simd_sum(dot(q4[r], k4));
+                float new_m = max(m_sc[r], score);
+                float f = exp(m_sc[r] - new_m);
+                float p = exp(score - new_m);
+                m_sc[r] = new_m;
+                l_sm[r] = l_sm[r] * f + p;
+                o4[r] = o4[r] * f + p * v4;
+            }
+        }
+    }
+
+    for (uint r = 0; r < q_per_sg; ++r) {
+        uint qh = qh_base + r;
+        if (qh < qh_lim) {
+            uint64_t p_idx = (uint64_t(m) * n_q + qh) * n_splits + sp;
+            *(device float4*)(part_o + p_idx * 128u + lid * 4u) = o4[r];
+            if (lid == 0u) {
+                part_ml[p_idx * 2u + 0u] = m_sc[r];
+                part_ml[p_idx * 2u + 1u] = l_sm[r];
+            }
+        }
+    }
+}
+
 kernel void mg_gqa_splitkv_reduce(
     device const float* part_o   [[buffer(0)]],
     device const float* part_ml  [[buffer(1)]],

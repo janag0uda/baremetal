@@ -2283,6 +2283,64 @@ int main() {
                     printf("[%s] %-36s argmax=%s, max_err=%.2e\n", ok ? "PASS" : "FAIL", "MuseGlimmer LM-Head M1+Softcap", got_arg == ref_arg ? "exact" : "DIFF", max_err);
                     if (!ok) ++fails;
                 }
+
+                // 11. mg_gqa_splitkv_gqa_stage1 + mg_gqa_splitkv_reduce (32Q/2KV, M=4, seq=512, SWA ring vs mg_gqa_attn_gated!)
+                {
+                    const uint32_t M = 4, n_q = 32, n_kv = 2, HD = 128, pos0 = 512, cap = 600, use_ring = 1, win = 512, nsp = 8;
+                    std::vector<float> q_rot((size_t)M * n_q * HD), g_raw((size_t)M * n_q * HD);
+                    std::vector<__fp16> kv_k((size_t)n_kv * cap * HD), kv_v((size_t)n_kv * cap * HD);
+                    for (auto& v : q_rot) v = ud(rng) * 0.5f;
+                    for (auto& v : g_raw) v = ud(rng);
+                    for (auto& v : kv_k) v = (__fp16)(ud(rng) * 0.5f);
+                    for (auto& v : kv_v) v = (__fp16)(ud(rng) * 0.5f);
+
+                    id<MTLBuffer> bqr = to_buf(q_rot.data(), q_rot.size() * 4);
+                    id<MTLBuffer> bg  = to_buf(g_raw.data(), g_raw.size() * 4);
+                    id<MTLBuffer> bkk = to_buf(kv_k.data(), kv_k.size() * 2);
+                    id<MTLBuffer> bkv = to_buf(kv_v.data(), kv_v.size() * 2);
+                    id<MTLBuffer> bpo = to_buf(nullptr, (size_t)M * n_q * nsp * HD * 4);
+                    id<MTLBuffer> bpm = to_buf(nullptr, (size_t)M * n_q * nsp * 2 * 4);
+                    id<MTLBuffer> bo_ref = to_buf(nullptr, (size_t)M * n_q * HD * 2);
+                    id<MTLBuffer> bo_gqa = to_buf(nullptr, (size_t)M * n_q * HD * 2);
+
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    // Reference: mg_gqa_attn_gated
+                    [enc setComputePipelineState:mg_pso("mg_gqa_attn_gated")];
+                    [enc setBuffer:bqr offset:0 atIndex:0]; [enc setBuffer:bg offset:0 atIndex:1];
+                    [enc setBuffer:bkk offset:0 atIndex:2]; [enc setBuffer:bkv offset:0 atIndex:3];
+                    [enc setBuffer:bo_ref offset:0 atIndex:4]; [enc setBytes:&pos0 length:4 atIndex:5];
+                    [enc setBytes:&win length:4 atIndex:6]; [enc setBytes:&cap length:4 atIndex:7];
+                    [enc setBytes:&use_ring length:4 atIndex:8]; [enc setBytes:&n_q length:4 atIndex:9];
+                    [enc setBytes:&n_kv length:4 atIndex:10];
+                    [enc dispatchThreadgroups:MTLSizeMake(n_q, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                    // GQA-Grouped Split-KV Stage 1 + Stage 2
+                    [enc setComputePipelineState:mg_pso("mg_gqa_splitkv_gqa_stage1")];
+                    [enc setBuffer:bqr offset:0 atIndex:0]; [enc setBuffer:bkk offset:0 atIndex:1];
+                    [enc setBuffer:bkv offset:0 atIndex:2]; [enc setBuffer:bpo offset:0 atIndex:3];
+                    [enc setBuffer:bpm offset:0 atIndex:4]; [enc setBytes:&pos0 length:4 atIndex:5];
+                    [enc setBytes:&win length:4 atIndex:6]; [enc setBytes:&cap length:4 atIndex:7];
+                    [enc setBytes:&use_ring length:4 atIndex:8]; [enc setBytes:&n_q length:4 atIndex:9];
+                    [enc setBytes:&n_kv length:4 atIndex:10]; [enc setBytes:&nsp length:4 atIndex:11];
+                    [enc dispatchThreadgroups:MTLSizeMake(n_kv, nsp, M) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                    [enc setComputePipelineState:mg_pso("mg_gqa_splitkv_reduce")];
+                    [enc setBuffer:bpo offset:0 atIndex:0]; [enc setBuffer:bpm offset:0 atIndex:1];
+                    [enc setBuffer:bg offset:0 atIndex:2]; [enc setBuffer:bo_gqa offset:0 atIndex:3];
+                    [enc setBytes:&n_q length:4 atIndex:4]; [enc setBytes:&nsp length:4 atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(n_q, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+
+                    const __fp16* r_out = (const __fp16*)[bo_ref contents];
+                    const __fp16* g_out = (const __fp16*)[bo_gqa contents];
+                    double max_err = 0.0;
+                    for (size_t i = 0; i < (size_t)M * n_q * HD; ++i)
+                        max_err = std::max(max_err, std::fabs((double)(float)g_out[i] - (double)(float)r_out[i]));
+                    bool ok = max_err < 1e-3;
+                    printf("[%s] %-36s max_err=%.2e\n", ok ? "PASS" : "FAIL", "MuseGlimmer GQA Split-KV (32Q/2KV)", max_err);
+                    if (!ok) ++fails;
+                }
             }
         }
     }

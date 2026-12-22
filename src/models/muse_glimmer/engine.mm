@@ -1,6 +1,7 @@
 #import "engine.hpp"
 #import "weights.hpp"
 #import "../../core/residency.hpp"
+#import <Accelerate/Accelerate.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <algorithm>
@@ -22,7 +23,7 @@ namespace {
 
 static constexpr uint32_t MAX_BATCH = 256;
 static constexpr uint32_t SWA_RING_PAD = 64;
-static constexpr uint32_t SPLITKV_SPLITS = 8;
+static constexpr uint32_t SPLITKV_SPLITS = 32;
 
 inline double now_ms() {
     using namespace std::chrono;
@@ -138,6 +139,7 @@ class MuseGlimmerEngine final : public ModelEngine {
     id<MTLComputePipelineState> p_qk_rope_ = nil;
     id<MTLComputePipelineState> p_gqa_gated_ = nil;
     id<MTLComputePipelineState> p_gqa_skv1_ = nil;
+    id<MTLComputePipelineState> p_gqa_skv1_gqa_ = nil;
     id<MTLComputePipelineState> p_gqa_skv2_ = nil;
     id<MTLComputePipelineState> p_swiglu_ = nil;
     id<MTLComputePipelineState> p_lm_m1_ = nil;
@@ -216,6 +218,7 @@ class MuseGlimmerEngine final : public ModelEngine {
     std::vector<int32_t> cached_tokens_;
     int32_t cached_first_tok_ = -1;
     std::vector<float> cached_last_logits_;
+    std::vector<float> softmax_scratch_;
 
     id<MTLBuffer> alloc_priv(size_t bytes) {
         return [device_ newBufferWithLength:std::max<size_t>(bytes, 256) options:MTLResourceStorageModePrivate];
@@ -323,7 +326,8 @@ class MuseGlimmerEngine final : public ModelEngine {
     // Leaves final_norm(x) in buf_xn_h_ [M, H]!
     void encode_target_layers(id<MTLComputeCommandEncoder> enc,
                               uint32_t M, uint32_t pos0,
-                              bool capture_taps) {
+                              bool capture_taps,
+                              uint32_t tap_row_offset = 0u) {
         const auto& c = w_.cfg;
         uint32_t H = (uint32_t)c.hidden_size;
         uint32_t FF = (uint32_t)c.intermediate_size;
@@ -386,10 +390,14 @@ class MuseGlimmerEngine final : public ModelEngine {
             [enc dispatchThreadgroups:MTLSizeMake(n_kv + n_q, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             mem_barrier(enc);
 
-            bool use_splitkv = (M <= 16u && !use_ring && (pos0 + M) > 512u);
+            uint32_t eff_k = use_ring ? std::min<uint32_t>(pos0 + M, win) : (pos0 + M);
+            // Only engage GQA-grouped Split-KV when context exceeds 2048 (Full layers > 2K):
+            // for eff_k <= 2048 (incl. all 39 SWA layers), 2 KV heads (<= 1 MB) fit in L2/SLC
+            // and single-pass mg_gqa_attn_gated avoids the 2nd kernel launch + register pressure.
+            bool use_splitkv = (!use_ring && M <= 16u && eff_k > 2048u);
             if (use_splitkv) {
-                uint32_t nsp = SPLITKV_SPLITS;
-                [enc setComputePipelineState:p_gqa_skv1_];
+                uint32_t nsp = std::clamp<uint32_t>(eff_k / 256u, 8u, SPLITKV_SPLITS);
+                [enc setComputePipelineState:p_gqa_skv1_gqa_];
                 [enc setBuffer:buf_q_rot_ offset:0 atIndex:0];
                 [enc setBuffer:kv_k_[(size_t)i] offset:0 atIndex:1];
                 [enc setBuffer:kv_v_[(size_t)i] offset:0 atIndex:2];
@@ -402,7 +410,7 @@ class MuseGlimmerEngine final : public ModelEngine {
                 [enc setBytes:&n_q length:4 atIndex:9];
                 [enc setBytes:&n_kv length:4 atIndex:10];
                 [enc setBytes:&nsp length:4 atIndex:11];
-                [enc dispatchThreadgroups:MTLSizeMake(n_q, nsp, M) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(n_kv, nsp, M) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 mem_barrier(enc);
 
                 [enc setComputePipelineState:p_gqa_skv2_];
@@ -491,9 +499,10 @@ class MuseGlimmerEngine final : public ModelEngine {
             // Capture DFlash 2 hidden-state tap right after layer i (if tapped!)
             if (capture_taps && has_dflash_ && tap_slot_for_layer_[(size_t)i] >= 0) {
                 uint32_t slot = (uint32_t)tap_slot_for_layer_[(size_t)i];
+                uint64_t tap_byte_off = (uint64_t)tap_row_offset * (5u * (uint64_t)H) * sizeof(uint16_t);
                 [enc setComputePipelineState:p_df_tap_];
                 [enc setBuffer:buf_x_ offset:0 atIndex:0];
-                [enc setBuffer:buf_df_taps_ offset:0 atIndex:1];
+                [enc setBuffer:buf_df_taps_ offset:tap_byte_off atIndex:1];
                 [enc setBytes:&H length:4 atIndex:2];
                 [enc setBytes:&slot length:4 atIndex:3];
                 [enc dispatchThreads:MTLSizeMake(H, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -943,6 +952,7 @@ public:
         p_qk_rope_       = make_pso("mg_qk_norm_rope_store");
         p_gqa_gated_     = make_pso("mg_gqa_attn_gated");
         p_gqa_skv1_      = make_pso("mg_gqa_splitkv_stage1");
+        p_gqa_skv1_gqa_  = make_pso("mg_gqa_splitkv_gqa_stage1");
         p_gqa_skv2_      = make_pso("mg_gqa_splitkv_reduce");
         p_swiglu_        = make_pso("mg_swiglu_f16");
         p_lm_m1_         = make_pso("mg_lm_head_m1_q8");
@@ -959,7 +969,7 @@ public:
         if (!p_embed_q8_ || !p_rmsnorm_ || !p_post_res_next_ || !p_qgemv_q8_ ||
             !p_qgemm_q8_8_ || !p_qgemm_q8_16_ ||
             !p_qgemm_q8_64_ || !p_qgemm_q4_16_ || !p_bf16_gemm_ ||
-            !p_qk_rope_ || !p_gqa_gated_ || !p_gqa_skv1_ || !p_gqa_skv2_ ||
+            !p_qk_rope_ || !p_gqa_gated_ || !p_gqa_skv1_ || !p_gqa_skv1_gqa_ || !p_gqa_skv2_ ||
             !p_swiglu_ || !p_lm_m1_ || !p_lm_sm_ || !p_argmax_ || !p_topk1_ || !p_topk2_ ||
             !p_df_tap_ || !p_df_conv_prep_ || !p_df_conv_fin_ || !p_df_qk_rope_ || !p_df_attn_) {
             return false;
@@ -1285,13 +1295,67 @@ public:
             return st;
         }
 
-        // --- Pipelined DFlash 2 Speculative Decode Path ---
+        // --- Pipelined DFlash 2 Speculative Decode Path (with Adaptive M=1 Auto-Bypass) ---
         const uint32_t B = df_block_;
         const uint32_t n_pred = B - 1u;
         int32_t anchor = first_token;
         std::vector<int32_t> draft_toks(n_pred);
         uint32_t cand_ids[16][16];
         float q_probs[16][16];
+
+        if (!greedy && (int)softmax_scratch_.size() < w_.cfg.vocab_size) {
+            softmax_scratch_.resize((size_t)w_.cfg.vocab_size);
+        }
+
+        // Helper: run a fast raw M=1 burst while keeping DFlash 2 ring cache 100% continuous (batched tap flush!)
+        auto run_raw_m1_burst = [&](int burst_tokens) -> bool {
+            uint32_t pending = 0u;
+            uint32_t pending_pos0 = seq_pos_;
+            for (int k = 0; k < burst_tokens && st.generated_tokens < max_new_tokens && (int)seq_pos_ + 2 < max_ctx_; ++k) {
+                uint32_t* tp = (uint32_t*)[buf_toks_ contents];
+                tp[0] = (uint32_t)anchor;
+                uint32_t pos = seq_pos_;
+                if (pending == 0u) pending_pos0 = pos;
+                bool flush_now = (pending + 1u == 8u);
+                @autoreleasepool {
+                    id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                    encode_target_layers(enc, 1u, pos, /*capture_taps=*/true, /*tap_row_offset=*/pending);
+                    encode_lm_head(enc, buf_xn_h_, 0, 1u, !greedy);
+                    if (flush_now) {
+                        encode_df_commit_taps(enc, 8u, pending_pos0);
+                    }
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                }
+                seq_pos_++;
+                st.spec_rounds++;
+                pending = flush_now ? 0u : (pending + 1u);
+
+                int32_t next_tok = greedy
+                    ? (int32_t)((const uint32_t*)[buf_out_tok_ contents])[0]
+                    : sample_from_logits((const float*)[buf_logits_ contents], w_.cfg.vocab_size, sampling, rng);
+
+                if (is_stop(next_tok)) { st.hit_eos = true; return false; }
+                st.generated_tokens++;
+                anchor = next_tok;
+                if (!on_token(next_tok) || st.generated_tokens >= max_new_tokens) return false;
+            }
+            // Flush any remaining pending taps + draft next probe block in a single CB
+            double td0 = now_ms();
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                if (pending > 0u) encode_df_commit_taps(enc, pending, pending_pos0);
+                encode_df_draft(enc, anchor, seq_pos_);
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+            }
+            st.draft_ms += now_ms() - td0;
+            return true;
+        };
 
         // Initial draft from prefill context
         {
@@ -1306,6 +1370,10 @@ public:
             }
             st.draft_ms += now_ms() - td0;
         }
+
+        double ema_al = 3.5;
+        int df_rounds_streak = 0;
+        bool probing_after_bypass = false;
 
         while (st.generated_tokens < max_new_tokens && (int)seq_pos_ + (int)B + 1 < max_ctx_) {
             select_df_path(anchor, sampling, rng, draft_toks, cand_ids, q_probs);
@@ -1347,7 +1415,6 @@ public:
                     }
                 }
                 if (n_accept == B) {
-                    // Bonus token from slot B - 1!
                     emitted[n_emit++] = (int32_t)out_toks[B - 1u];
                 }
             } else {
@@ -1356,14 +1423,20 @@ public:
                 const float inv_t = 1.0f / std::max(sampling.temperature, 1e-5f);
                 std::uniform_real_distribution<float> u01(0.0f, 1.0f);
                 bool all_ok = true;
+                float* sbuf = softmax_scratch_.data();
                 for (uint32_t j = 0; j < n_pred; ++j) {
                     const float* lg = all_lg + (size_t)j * V;
                     float mx = -1e30f;
-                    for (int v = 0; v < V; ++v) if (lg[v] > mx) mx = lg[v];
-                    double z = 0.0;
-                    for (int v = 0; v < V; ++v) z += std::exp((double)(lg[v] - mx) * (double)inv_t);
+                    vDSP_maxv(lg, 1, &mx, (vDSP_Length)V);
+                    float neg_mx = -mx;
+                    vDSP_vsadd(lg, 1, &neg_mx, sbuf, 1, (vDSP_Length)V);
+                    vDSP_vsmul(sbuf, 1, &inv_t, sbuf, 1, (vDSP_Length)V);
+                    int vn = V;
+                    vvexpf(sbuf, sbuf, &vn);
+                    float z = 0.0f;
+                    vDSP_sve(sbuf, 1, &z, (vDSP_Length)V);
                     int32_t dtok = draft_toks[j];
-                    float p_d = (float)(std::exp((double)(lg[dtok] - mx) * (double)inv_t) / std::max(z, 1e-12));
+                    float p_d = sbuf[dtok] / std::max(z, 1e-12f);
                     float q_d = 1e-9f;
                     for (int c = 0; c < df_.cfg.selector_top_k; ++c) {
                         if ((int32_t)cand_ids[j][c] == dtok) { q_d = std::max(q_probs[j][c], 1e-9f); break; }
@@ -1372,7 +1445,6 @@ public:
                         emitted[n_emit++] = dtok;
                         n_accept++;
                     } else {
-                        // Sample residual token from target distribution
                         emitted[n_emit++] = sample_from_logits(lg, V, sampling, rng);
                         all_ok = false;
                         break;
@@ -1395,6 +1467,44 @@ public:
                 if (!on_token(tok) || st.generated_tokens >= max_new_tokens) { stop_now = true; break; }
             }
             if (stop_now) break;
+
+            // Adaptive DFlash 2 bypass: if sampled acceptance falls below M=1 break-even (~2.2),
+            // commit current taps and run a fast 64-token raw M=1 burst before re-probing!
+            bool enter_bypass = false;
+            if (!greedy) {
+                if (probing_after_bypass) {
+                    if (n_emit >= 3u) {
+                        probing_after_bypass = false;
+                        ema_al = 3.2;
+                        df_rounds_streak = 0;
+                    } else {
+                        enter_bypass = true;
+                    }
+                } else {
+                    ema_al = 0.8 * ema_al + 0.2 * (double)n_emit;
+                    df_rounds_streak++;
+                    if (df_rounds_streak >= 8 && ema_al < 2.20) {
+                        enter_bypass = true;
+                    }
+                }
+            }
+
+            if (enter_bypass) {
+                // Commit the accepted taps from this verify round first so df_ring stays continuous
+                double td0 = now_ms();
+                @autoreleasepool {
+                    id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                    encode_df_commit_taps(enc, n_accept, pos0);
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                }
+                st.draft_ms += now_ms() - td0;
+                probing_after_bypass = true;
+                if (!run_raw_m1_burst(64)) break;
+                continue;
+            }
 
             // Single CommandBuffer: commit n_accept target taps to DFlash 2 ring AND draft next block!
             double td0 = now_ms();
