@@ -1507,9 +1507,11 @@ class HttpServer {
             int cp = (int)tok.encode(full_prompt.substr(0, sys_end_len)).size();
             if (cp > 0 && cp < (int)ids.size()) checkpoint_hints.push_back(cp);
         }
-        if (turn_end_len > sys_end_len && turn_end_len < full_prompt.size()) {
-            int cp = (int)tok.encode(full_prompt.substr(0, turn_end_len)).size();
-            if (cp > 0 && cp < (int)ids.size()) checkpoint_hints.push_back(cp);
+        if (turn_end_len > sys_end_len && turn_end_len <= full_prompt.size()) {
+            int cp = (turn_end_len == full_prompt.size())
+                ? (int)ids.size()
+                : (int)tok.encode(full_prompt.substr(0, turn_end_len)).size();
+            if (cp > 0 && cp <= (int)ids.size()) checkpoint_hints.push_back(cp);
         }
 
         std::lock_guard<std::mutex> infer_lock(infer_mu_);

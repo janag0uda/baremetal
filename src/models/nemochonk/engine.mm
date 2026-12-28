@@ -1222,7 +1222,8 @@ class NemoChonkEngine final : public ModelEngine {
                 return;
             }
         }
-        if (checkpoints_.size() >= 4) checkpoints_.erase(checkpoints_.begin());
+        // Preserve checkpoints_[0] (system prompt) and evict oldest turn checkpoint when full
+        if (checkpoints_.size() >= 4) checkpoints_.erase(checkpoints_.begin() + 1);
         checkpoints_.push_back(std::move(cp));
     }
 
@@ -1530,7 +1531,7 @@ public:
         std::vector<int> sorted_hints;
         if (use_cache) {
             for (int h : checkpoint_hints) {
-                if (h > start_idx && h < total) sorted_hints.push_back(h);
+                if (h > start_idx && h <= total) sorted_hints.push_back(h);
             }
             std::sort(sorted_hints.begin(), sorted_hints.end());
             sorted_hints.erase(std::unique(sorted_hints.begin(), sorted_hints.end()), sorted_hints.end());
