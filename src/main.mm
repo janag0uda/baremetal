@@ -1,6 +1,7 @@
 #import "core/engine.hpp"
 #import "core/http_server.hpp"
 #import "models/acemusic/engine.hpp"
+#import <Foundation/Foundation.h>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -10,6 +11,116 @@
 #include <vector>
 
 using Clock = std::chrono::steady_clock;
+
+// Auto-sync Pi coding agent (~/.pi/agent/models.json & settings.json) when a baremetal
+// LLM server becomes READY on a port already configured as a Pi provider (e.g. :8081).
+static void sync_pi_agent_config(const std::string& model_name, int port, int max_ctx, bool supports_vision) {
+    @autoreleasepool {
+        NSString* piDir = [NSHomeDirectory() stringByAppendingPathComponent:@".pi/agent"];
+        NSString* modelsPath = [piDir stringByAppendingPathComponent:@"models.json"];
+        NSData* mData = [NSData dataWithContentsOfFile:modelsPath];
+        if (!mData) return;
+
+        NSError* err = nil;
+        id parsed = [NSJSONSerialization JSONObjectWithData:mData options:NSJSONReadingMutableContainers error:&err];
+        if (![parsed isKindOfClass:[NSMutableDictionary class]]) return;
+        NSMutableDictionary* root = (NSMutableDictionary*)parsed;
+        NSMutableDictionary* providers = root[@"providers"];
+        if (![providers isKindOfClass:[NSMutableDictionary class]]) return;
+
+        NSString* needle1 = [NSString stringWithFormat:@"127.0.0.1:%d", port];
+        NSString* needle2 = [NSString stringWithFormat:@"localhost:%d", port];
+        NSString* matchedProvider = nil;
+        NSMutableDictionary* matchedProvDict = nil;
+        for (NSString* key in providers) {
+            id val = providers[key];
+            if (![val isKindOfClass:[NSMutableDictionary class]]) continue;
+            NSString* baseUrl = val[@"baseUrl"];
+            if ([baseUrl isKindOfClass:[NSString class]] &&
+                ([baseUrl containsString:needle1] || [baseUrl containsString:needle2])) {
+                matchedProvider = key;
+                matchedProvDict = (NSMutableDictionary*)val;
+                break;
+            }
+        }
+        if (!matchedProvider || !matchedProvDict) return;
+
+        NSString* modelId = [NSString stringWithUTF8String:model_name.c_str()];
+        NSString* displayName = [NSString stringWithFormat:@"Baremetal %@ (M1 Ultra Metal)", modelId];
+        NSArray* inputs = supports_vision ? @[@"text", @"image"] : @[@"text"];
+        NSNumber* ctxNum = @(std::max(max_ctx, 4096));
+
+        NSMutableArray* models = matchedProvDict[@"models"];
+        if (![models isKindOfClass:[NSMutableArray class]]) {
+            models = [NSMutableArray array];
+            matchedProvDict[@"models"] = models;
+        }
+
+        NSMutableDictionary* existing = nil;
+        for (id item in models) {
+            if ([item isKindOfClass:[NSMutableDictionary class]] &&
+                [item[@"id"] isKindOfClass:[NSString class]] &&
+                [item[@"id"] isEqualToString:modelId]) {
+                existing = (NSMutableDictionary*)item;
+                break;
+            }
+        }
+        if (existing) {
+            existing[@"name"] = displayName;
+            existing[@"input"] = inputs;
+            existing[@"contextWindow"] = ctxNum;
+        } else {
+            NSMutableDictionary* entry = [@{
+                @"id": modelId,
+                @"name": displayName,
+                @"reasoning": @YES,
+                @"input": inputs,
+                @"contextWindow": ctxNum,
+                @"maxTokens": @(32768),
+                @"cost": @{@"input": @0, @"output": @0, @"cacheRead": @0, @"cacheWrite": @0},
+                @"thinkingLevelMap": @{
+                    @"minimal": @"low",
+                    @"low": @"low",
+                    @"medium": @"high",
+                    @"high": @"high",
+                    @"xhigh": @"xhigh",
+                    @"max": @"xhigh"
+                }
+            } mutableCopy];
+            [models insertObject:entry atIndex:0];
+        }
+
+        NSJSONWritingOptions wopts = NSJSONWritingPrettyPrinted;
+        if (@available(macOS 10.15, *)) {
+            wopts |= NSJSONWritingWithoutEscapingSlashes;
+        }
+        NSData* outModels = [NSJSONSerialization dataWithJSONObject:root options:wopts error:&err];
+        if (outModels) {
+            [outModels writeToFile:modelsPath options:NSDataWritingAtomic error:&err];
+        }
+
+        NSString* settingsPath = [piDir stringByAppendingPathComponent:@"settings.json"];
+        NSData* sData = [NSData dataWithContentsOfFile:settingsPath];
+        if (sData) {
+            id sParsed = [NSJSONSerialization JSONObjectWithData:sData options:NSJSONReadingMutableContainers error:&err];
+            if ([sParsed isKindOfClass:[NSMutableDictionary class]]) {
+                NSMutableDictionary* settings = (NSMutableDictionary*)sParsed;
+                NSString* defProv = settings[@"defaultProvider"];
+                if ([defProv isKindOfClass:[NSString class]] && [defProv isEqualToString:matchedProvider]) {
+                    settings[@"defaultModel"] = modelId;
+                    NSData* outSettings = [NSJSONSerialization dataWithJSONObject:settings options:wopts error:&err];
+                    if (outSettings) {
+                        [outSettings writeToFile:settingsPath options:NSDataWritingAtomic error:&err];
+                    }
+                }
+            }
+        }
+
+        fprintf(stderr, "[baremetal-server] Synced Pi config (~/.pi/agent): provider=%s model=%s (ctx=%d, vision=%s)\n",
+                [matchedProvider UTF8String], model_name.c_str(), max_ctx, supports_vision ? "yes" : "no");
+        fflush(stderr);
+    }
+}
 
 static void print_usage(const char* prog) {
     fprintf(stderr,
@@ -282,6 +393,7 @@ int main(int argc, char** argv) {
         scfg.port = port;
         scfg.showcase_path = showcase_path;
         scfg.load = lopts;
+        scfg.on_ready = sync_pi_agent_config;
         baremetal::HttpServer server(scfg);
         return server.run();
     }

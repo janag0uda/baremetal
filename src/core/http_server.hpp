@@ -442,6 +442,7 @@ struct ServerConfig {
     int port = 8081;
     std::string showcase_path;
     LoadOptions load;
+    std::function<void(const std::string& model_name, int port, int max_ctx, bool supports_vision)> on_ready;
 };
 
 class HttpServer {
@@ -2221,6 +2222,9 @@ public:
                     arch_label(arch_), info_.spec_mode.c_str(), load_ms_, warm_ms_,
                     (double)info_.core_weight_bytes / 1e9, cfg_.load.max_ctx);
             fflush(stderr);
+            if (cfg_.on_ready && arch_ != ModelArch::AceMusic) {
+                cfg_.on_ready(model_name_, cfg_.port, cfg_.load.max_ctx, info_.supports_vision);
+            }
         });
         loader.detach();
 
