@@ -387,8 +387,13 @@ final class BaremetalViewModel: ObservableObject {
     }
 
     func pollOnce() async {
+        // Never mutate @Published state while a macOS menu/Picker dropdown is tracking!
+        if RunLoop.current.currentMode == .eventTracking { return }
+
         let mem = readUnifiedMemory()
-        if mem != memory { memory = mem }
+        if abs(mem.usedGB - memory.usedGB) >= 0.1 || abs(mem.wiredGB - memory.wiredGB) >= 0.1 || abs(mem.totalGB - memory.totalGB) >= 0.1 {
+            memory = mem
+        }
 
         let arNow = !FileManager.default.fileExists(atPath: noAutoRestartFlagPath)
         if arNow != autoRestart { autoRestart = arNow }
@@ -1470,9 +1475,6 @@ final class BaremetalAppDelegate: NSObject, NSApplicationDelegate {
         }
         let nc = NotificationCenter.default
         observers.append(nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.triggerRefresh()
-        })
-        observers.append(nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] _ in
             self?.triggerRefresh()
         })
         observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in

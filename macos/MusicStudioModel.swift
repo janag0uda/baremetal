@@ -675,6 +675,7 @@ final class MusicStudioViewModel: ObservableObject {
     }
 
     func pollHealth() async {
+        if RunLoop.current.currentMode == .eventTracking { return }
         await checkLibraryChangedOnDisk()
         if isTransitioning { return }
         let gen = pollGeneration
