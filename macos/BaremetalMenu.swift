@@ -903,6 +903,114 @@ enum BMTheme {
 
 // MARK: - Popover UI
 
+// MARK: - Pure SwiftUI Model Dropdown (immune to macOS NSPopUpButton / NSMenu tracking bugs)
+
+struct ModelDropdownSelector: View {
+    @ObservedObject var vm: BaremetalViewModel
+    var compact: Bool = false
+    @State private var isExpanded: Bool = false
+
+    private var selectedModel: DiscoveredModel? {
+        vm.models.first(where: { $0.id == vm.selectedModelPath }) ?? vm.models.first
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button(action: {
+                withAnimation(.easeInOut(duration: 0.14)) {
+                    isExpanded.toggle()
+                }
+            }) {
+                HStack(spacing: 6) {
+                    if let m = selectedModel {
+                        let isLive = (vm.health?.model_path.map(BaremetalViewModel.canonicalPath) == m.id)
+                        if isLive {
+                            Circle().fill(BMTheme.green).frame(width: 6, height: 6)
+                        }
+                        Text(m.name)
+                            .font(.system(size: compact ? 11 : 12, weight: .medium))
+                            .foregroundColor(BMTheme.textPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        Text(compact
+                             ? "\(String(format: "%.0fG", m.sizeGB))"
+                             : "\(m.archLabel) · \(String(format: "%.0f", m.sizeGB)) GB")
+                            .font(.system(size: compact ? 9.5 : 10, design: .monospaced))
+                            .foregroundColor(BMTheme.textMuted)
+                            .lineLimit(1)
+                    } else {
+                        Text("No models found")
+                            .font(.system(size: compact ? 11 : 12))
+                            .foregroundColor(BMTheme.textMuted)
+                        Spacer()
+                    }
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(BMTheme.accent)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, compact ? 6 : 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.white.opacity(0.07))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7)
+                        .stroke(isExpanded ? BMTheme.accent.opacity(0.75) : BMTheme.border, lineWidth: 1)
+                )
+                .cornerRadius(7)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(vm.models) { m in
+                        let isSelected = (vm.selectedModelPath == m.id)
+                        let isLive = (vm.health?.model_path.map(BaremetalViewModel.canonicalPath) == m.id)
+                        Button(action: {
+                            vm.selectedModelPath = m.id
+                            vm.applyArchDefaultsIfSwitched(to: m.id)
+                            withAnimation(.easeInOut(duration: 0.12)) {
+                                isExpanded = false
+                            }
+                        }) {
+                            HStack(spacing: 6) {
+                                Image(systemName: isSelected ? "checkmark" : (isLive ? "circle.fill" : ""))
+                                    .font(.system(size: isSelected ? 9.5 : 6, weight: .bold))
+                                    .foregroundColor(isSelected ? BMTheme.accent : BMTheme.green)
+                                    .frame(width: 12)
+                                Text(m.name)
+                                    .font(.system(size: compact ? 10.5 : 11.5, weight: isSelected ? .semibold : .regular))
+                                    .foregroundColor(isSelected ? BMTheme.textPrimary : BMTheme.textPrimary.opacity(0.88))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer(minLength: 6)
+                                Text(compact
+                                     ? "\(String(format: "%.0fG", m.sizeGB))"
+                                     : "\(m.archLabel) · \(String(format: "%.0f", m.sizeGB)) GB")
+                                    .font(.system(size: compact ? 9 : 9.5, design: .monospaced))
+                                    .foregroundColor(BMTheme.textMuted)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, compact ? 5 : 6)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(isSelected ? BMTheme.accent.opacity(0.18) : Color.clear)
+                            .cornerRadius(5)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(5)
+                .background(Color(red: 0.08, green: 0.085, blue: 0.105))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(BMTheme.accent.opacity(0.45), lineWidth: 1))
+                .cornerRadius(8)
+            }
+        }
+    }
+}
+
 struct BaremetalPopoverView: View {
     @ObservedObject var vm: BaremetalViewModel
     @ObservedObject var musicVM: MusicStudioViewModel
@@ -1181,19 +1289,8 @@ struct BaremetalPopoverView: View {
             // Collapsible Model Switcher & Server Controls
             DisclosureGroup(isExpanded: $showControls) {
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 6) {
-                        Picker("Model", selection: $vm.selectedModelPath) {
-                            ForEach(vm.models) { m in
-                                let isLive = (vm.health?.model_path.map(BaremetalViewModel.canonicalPath) == m.id)
-                                Text("\(isLive ? "● " : "")\(m.name) (\(m.archLabel), \(String(format: "%.0fG", m.sizeGB)))")
-                                    .tag(m.id)
-                            }
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.menu)
-                        .onChange(of: vm.selectedModelPath) { _, newPath in
-                            vm.applyArchDefaultsIfSwitched(to: newPath)
-                        }
+                    HStack(alignment: .top, spacing: 6) {
+                        ModelDropdownSelector(vm: vm, compact: true)
                         Button(action: { vm.scanModels() }) {
                             Image(systemName: "arrow.clockwise")
                                 .font(.system(size: 10.5, weight: .semibold))

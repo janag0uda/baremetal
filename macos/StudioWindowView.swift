@@ -1423,17 +1423,7 @@ struct LLMDashboardWorkspace: View {
                             .buttonStyle(.plain)
                         }
 
-                        Picker("Model", selection: $vm.selectedModelPath) {
-                            ForEach(vm.models) { m in
-                                let isLive = (vm.health?.model_path.map(BaremetalViewModel.canonicalPath) == m.id)
-                                Text("\(isLive ? "● " : "")\(m.name)  [\(m.archLabel) · \(String(format: "%.0f", m.sizeGB)) GB]")
-                                    .tag(m.id)
-                            }
-                        }
-                        .labelsHidden()
-                        .onChange(of: vm.selectedModelPath) { _, newPath in
-                            vm.applyArchDefaultsIfSwitched(to: newPath)
-                        }
+                        ModelDropdownSelector(vm: vm, compact: false)
 
                         HStack(spacing: 12) {
                             VStack(alignment: .leading, spacing: 3) {
