@@ -1592,8 +1592,16 @@ class HttpServer {
         auto parse_mistral_tc = [&](const std::string& raw, int call_idx, ParsedToolCall& out) -> bool {
             size_t args_pos = raw.find("[ARGS]");
             if (args_pos == std::string::npos) return false;
+            std::string head = raw.substr(0, args_pos);
             out.id = "call_bm_" + std::to_string(call_idx);
-            out.name = trim_ws(raw.substr(0, args_pos));
+            size_t cid_pos = head.find("[CALL_ID]");
+            if (cid_pos != std::string::npos) {
+                out.name = trim_ws(head.substr(0, cid_pos));
+                std::string cid = trim_ws(head.substr(cid_pos + 9));
+                if (!cid.empty()) out.id = cid;
+            } else {
+                out.name = trim_ws(head);
+            }
             std::string a = trim_ws(raw.substr(args_pos + 6));
             out.arguments_json = a.empty() ? "{}" : a;
             return !out.name.empty();

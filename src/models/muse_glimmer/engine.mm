@@ -215,10 +215,18 @@ class MuseGlimmerEngine final : public ModelEngine {
     id<MTLBuffer> buf_df_topv_ = nil;    // [16, 16] f32 shared
     id<MTLBuffer> buf_df_topi_ = nil;    // [16, 16] u32 shared
 
-    // Prefix Cache (simple & exact: keeps last prefilled token sequence + KV snapshot for reuse!)
-    std::vector<int32_t> cached_tokens_;
-    int32_t cached_first_tok_ = -1;
-    std::vector<float> cached_last_logits_;
+    // Multi-turn GPU-blitted Prefix Cache (SWA + DFlash2 rings; Full KV stays live in-place!)
+    struct PrefixCheckpoint {
+        std::vector<int32_t> tokens;
+        uint32_t df_min_pos = 0;
+        std::vector<id<MTLBuffer>> swa_k;
+        std::vector<id<MTLBuffer>> swa_v;
+        std::vector<id<MTLBuffer>> df_k;
+        std::vector<id<MTLBuffer>> df_v;
+    };
+    static constexpr size_t MAX_CHECKPOINTS = 4;
+    std::vector<PrefixCheckpoint> checkpoints_;
+    std::vector<int32_t> current_tokens_;
     std::vector<float> softmax_scratch_;
 
     id<MTLBuffer> alloc_priv(size_t bytes) {
@@ -1099,12 +1107,103 @@ public:
     void reset() override {
         seq_pos_ = 0;
         df_min_pos_ = 0;
+        current_tokens_.clear();
     }
 
     void clear_prefix_cache() override {
-        cached_tokens_.clear();
-        cached_first_tok_ = -1;
-        cached_last_logits_.clear();
+        checkpoints_.clear();
+        current_tokens_.clear();
+    }
+
+    void save_checkpoint(const int32_t* tok_data, size_t len) {
+        if (len == 0 || len != (size_t)seq_pos_) return;
+        for (const auto& cp : checkpoints_) {
+            if (cp.tokens.size() == len &&
+                std::memcmp(cp.tokens.data(), tok_data, len * sizeof(int32_t)) == 0) {
+                return;
+            }
+        }
+        PrefixCheckpoint cp;
+        // Reuse buffers from evicted turn checkpoint if full, preserving checkpoints_[0] (system prompt)
+        if (checkpoints_.size() >= MAX_CHECKPOINTS) {
+            size_t evict_idx = (checkpoints_.size() > 1) ? 1 : 0;
+            cp = std::move(checkpoints_[evict_idx]);
+            checkpoints_.erase(checkpoints_.begin() + (ptrdiff_t)evict_idx);
+        }
+        cp.tokens.assign(tok_data, tok_data + len);
+        cp.df_min_pos = df_min_pos_;
+
+        const auto& c = w_.cfg;
+        size_t n_swa = 0;
+        for (int i = 0; i < c.num_hidden_layers; ++i) if (c.is_sliding[(size_t)i]) ++n_swa;
+        if (cp.swa_k.size() != n_swa) {
+            cp.swa_k.resize(n_swa);
+            cp.swa_v.resize(n_swa);
+            size_t s = 0;
+            for (int i = 0; i < c.num_hidden_layers; ++i) {
+                if (!c.is_sliding[(size_t)i]) continue;
+                cp.swa_k[s] = alloc_priv([kv_k_[(size_t)i] length]);
+                cp.swa_v[s] = alloc_priv([kv_v_[(size_t)i] length]);
+                ++s;
+            }
+        }
+        if (has_dflash_ && cp.df_k.size() != df_ring_k_.size()) {
+            cp.df_k.resize(df_ring_k_.size());
+            cp.df_v.resize(df_ring_v_.size());
+            for (size_t l = 0; l < df_ring_k_.size(); ++l) {
+                cp.df_k[l] = alloc_priv([df_ring_k_[l] length]);
+                cp.df_v[l] = alloc_priv([df_ring_v_[l] length]);
+            }
+        }
+
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            size_t s = 0;
+            for (int i = 0; i < c.num_hidden_layers; ++i) {
+                if (!c.is_sliding[(size_t)i]) continue;
+                [blit copyFromBuffer:kv_k_[(size_t)i] sourceOffset:0 toBuffer:cp.swa_k[s] destinationOffset:0 size:[kv_k_[(size_t)i] length]];
+                [blit copyFromBuffer:kv_v_[(size_t)i] sourceOffset:0 toBuffer:cp.swa_v[s] destinationOffset:0 size:[kv_v_[(size_t)i] length]];
+                ++s;
+            }
+            if (has_dflash_) {
+                for (size_t l = 0; l < df_ring_k_.size(); ++l) {
+                    [blit copyFromBuffer:df_ring_k_[l] sourceOffset:0 toBuffer:cp.df_k[l] destinationOffset:0 size:[df_ring_k_[l] length]];
+                    [blit copyFromBuffer:df_ring_v_[l] sourceOffset:0 toBuffer:cp.df_v[l] destinationOffset:0 size:[df_ring_v_[l] length]];
+                }
+            }
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+        }
+        checkpoints_.push_back(std::move(cp));
+    }
+
+    void restore_checkpoint(const PrefixCheckpoint& cp) {
+        const auto& c = w_.cfg;
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            size_t s = 0;
+            for (int i = 0; i < c.num_hidden_layers; ++i) {
+                if (!c.is_sliding[(size_t)i]) continue;
+                [blit copyFromBuffer:cp.swa_k[s] sourceOffset:0 toBuffer:kv_k_[(size_t)i] destinationOffset:0 size:[kv_k_[(size_t)i] length]];
+                [blit copyFromBuffer:cp.swa_v[s] sourceOffset:0 toBuffer:kv_v_[(size_t)i] destinationOffset:0 size:[kv_v_[(size_t)i] length]];
+                ++s;
+            }
+            if (has_dflash_) {
+                for (size_t l = 0; l < df_ring_k_.size(); ++l) {
+                    [blit copyFromBuffer:cp.df_k[l] sourceOffset:0 toBuffer:df_ring_k_[l] destinationOffset:0 size:[df_ring_k_[l] length]];
+                    [blit copyFromBuffer:cp.df_v[l] sourceOffset:0 toBuffer:df_ring_v_[l] destinationOffset:0 size:[df_ring_v_[l] length]];
+                }
+            }
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+        }
+        seq_pos_ = (uint32_t)cp.tokens.size();
+        df_min_pos_ = cp.df_min_pos;
+        current_tokens_ = cp.tokens;
     }
 
     EngineInfo info() const override {
@@ -1174,6 +1273,7 @@ public:
             pos += chunk;
         }
         seq_pos_ = total;
+        current_tokens_.assign(tokens.begin(), tokens.begin() + total);
         pr.prefill_ms = now_ms() - t0;
 
         if (!need_logits) {
@@ -1187,73 +1287,97 @@ public:
     }
 
     PrefillResult prefill_cached(const std::vector<int32_t>& tokens,
-                                 const std::vector<int>& /*checkpoint_hints*/ = {},
+                                 const std::vector<int>& checkpoint_hints = {},
                                  const SamplingParams& sampling = {}) override {
-        // Simple incremental prefix reuse when the live KV cache already holds a strict prefix!
-        // Note: Only safe if all SWA ring slots within sliding_window are intact (i.e. seq_pos == common_prefix).
-        size_t common = 0;
-        if (!cached_tokens_.empty() && seq_pos_ == (uint32_t)cached_tokens_.size()) {
-            size_t lim = std::min(tokens.size(), cached_tokens_.size());
-            while (common < lim && tokens[common] == cached_tokens_[common]) ++common;
-            if (common < cached_tokens_.size()) common = 0; // SWA ring may have overwritten earlier slots
-        }
-        if (common > 0 && common == tokens.size() && cached_first_tok_ >= 0 && sampling.temperature <= 0.0f) {
-            PrefillResult pr;
-            pr.first_token = cached_first_tok_;
-            pr.cached_tokens = (int)common;
-            pr.computed_tokens = 0;
-            pr.expanded_prompt_tokens = (int)tokens.size();
-            return pr;
-        }
-        if (common > 0 && common < tokens.size()) {
-            residency_.use();
-            PrefillResult pr;
-            double t0 = now_ms();
-            uint32_t total = (uint32_t)std::min<size_t>(tokens.size(), (size_t)max_ctx_ - 2);
-            pr.cached_tokens = (int)common;
-            pr.computed_tokens = (int)(total - common);
-            pr.expanded_prompt_tokens = (int)total;
-            bool need_logits = (sampling.temperature > 0.0f);
+        residency_.use();
+        PrefillResult pr;
+        if (tokens.empty()) return pr;
 
-            uint32_t pos = (uint32_t)common;
-            while (pos < total) {
-                uint32_t chunk = std::min<uint32_t>(total - pos, adaptive_batch_);
-                bool is_last = (pos + chunk == total);
-                uint32_t* tp = (uint32_t*)[buf_toks_ contents];
-                for (uint32_t j = 0; j < chunk; ++j) tp[j] = (uint32_t)tokens[pos + j];
+        double t0 = now_ms();
+        uint32_t total = (uint32_t)std::min<size_t>(tokens.size(), (size_t)max_ctx_ - 2);
+        pr.expanded_prompt_tokens = (int)total;
+        bool need_logits = (sampling.temperature > 0.0f);
 
-                @autoreleasepool {
-                    id<MTLCommandBuffer> cb = [queue_ commandBuffer];
-                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-                    encode_target_layers(enc, chunk, pos, has_dflash_);
-                    if (has_dflash_) encode_df_commit_taps(enc, chunk, pos);
-                    if (is_last) {
-                        uint64_t last_off = (uint64_t)(chunk - 1u) * (uint64_t)w_.cfg.hidden_size * sizeof(uint16_t);
-                        encode_lm_head(enc, buf_xn_h_, last_off, 1u, need_logits);
-                    }
-                    [enc endEncoding];
-                    [cb commit];
-                    [cb waitUntilCompleted];
+        // Find longest checkpoint whose tokens match both the new prompt AND live Full KV cache
+        uint32_t start_pos = 0;
+        const PrefixCheckpoint* best_cp = nullptr;
+        size_t best_len = 0;
+        for (const auto& cp : checkpoints_) {
+            size_t len = cp.tokens.size();
+            if (len < (size_t)total && len > best_len &&
+                std::equal(cp.tokens.begin(), cp.tokens.end(), tokens.begin()) &&
+                current_tokens_.size() >= len &&
+                std::equal(cp.tokens.begin(), cp.tokens.end(), current_tokens_.begin())) {
+                best_len = len;
+                best_cp = &cp;
+            }
+        }
+        if (best_cp) {
+            restore_checkpoint(*best_cp);
+            start_pos = (uint32_t)best_len;
+            pr.cached_tokens = (int)best_len;
+        } else {
+            reset();
+        }
+        pr.computed_tokens = (int)(total - start_pos);
+
+        // Sorted unique checkpoint save targets in (start_pos, total]
+        std::vector<uint32_t> hints;
+        for (int h : checkpoint_hints) {
+            if (h > (int)start_pos && h <= (int)total) hints.push_back((uint32_t)h);
+        }
+        std::sort(hints.begin(), hints.end());
+        hints.erase(std::unique(hints.begin(), hints.end()), hints.end());
+        size_t hint_i = 0;
+
+        uint32_t pos = start_pos;
+        adaptive_batch_ = MAX_BATCH;
+        while (pos < total) {
+            uint32_t next_stop = std::min<uint32_t>(total, pos + adaptive_batch_);
+            if (hint_i < hints.size() && hints[hint_i] < next_stop) {
+                next_stop = hints[hint_i];
+            }
+            uint32_t chunk = next_stop - pos;
+            bool is_last = (next_stop == total);
+            uint32_t* tp = (uint32_t*)[buf_toks_ contents];
+            for (uint32_t j = 0; j < chunk; ++j) tp[j] = (uint32_t)tokens[pos + j];
+
+            double c0 = now_ms();
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                encode_target_layers(enc, chunk, pos, has_dflash_);
+                if (has_dflash_) encode_df_commit_taps(enc, chunk, pos);
+                if (is_last) {
+                    uint64_t last_off = (uint64_t)(chunk - 1u) * (uint64_t)w_.cfg.hidden_size * sizeof(uint16_t);
+                    encode_lm_head(enc, buf_xn_h_, last_off, 1u, need_logits);
                 }
-                pos += chunk;
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
             }
-            seq_pos_ = total;
-            pr.prefill_ms = now_ms() - t0;
-            if (!need_logits) {
-                pr.first_token = (int32_t)((const uint32_t*)[buf_out_tok_ contents])[0];
-            } else {
-                uint64_t seed = sampling.seed ? sampling.seed : std::random_device{}();
-                std::mt19937_64 rng(seed);
-                pr.first_token = sample_from_logits((const float*)[buf_logits_ contents], w_.cfg.vocab_size, sampling, rng);
+            double cms = now_ms() - c0;
+            if (prefill_bound_ms_ > 0 && !is_last && chunk == adaptive_batch_ &&
+                cms > (double)prefill_bound_ms_ && adaptive_batch_ > 64u) {
+                adaptive_batch_ = std::max(64u, adaptive_batch_ >> 1);
             }
-            cached_tokens_.assign(tokens.begin(), tokens.begin() + total);
-            cached_first_tok_ = pr.first_token;
-            return pr;
+            pos = next_stop;
+            seq_pos_ = pos;
+            if (hint_i < hints.size() && pos == hints[hint_i]) {
+                save_checkpoint(tokens.data(), (size_t)pos);
+                ++hint_i;
+            }
         }
+        current_tokens_.assign(tokens.begin(), tokens.begin() + total);
+        pr.prefill_ms = now_ms() - t0;
 
-        PrefillResult pr = prefill(tokens, sampling);
-        cached_tokens_.assign(tokens.begin(), tokens.begin() + std::min<size_t>(tokens.size(), seq_pos_));
-        cached_first_tok_ = pr.first_token;
+        if (!need_logits) {
+            pr.first_token = (int32_t)((const uint32_t*)[buf_out_tok_ contents])[0];
+        } else {
+            uint64_t seed = sampling.seed ? sampling.seed : std::random_device{}();
+            std::mt19937_64 rng(seed);
+            pr.first_token = sample_from_logits((const float*)[buf_logits_ contents], w_.cfg.vocab_size, sampling, rng);
+        }
         return pr;
     }
 
@@ -1308,8 +1432,6 @@ public:
                 cur = next_tok;
                 if (!on_token(next_tok)) break;
             }
-            // Invalidate cached_tokens_ since seq_pos_ moved ahead
-            cached_tokens_.clear();
             return st;
         }
 
@@ -1543,7 +1665,6 @@ public:
         }
 
         df_block_ = saved_block;
-        cached_tokens_.clear();
         return st;
     }
 
