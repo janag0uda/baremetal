@@ -1610,7 +1610,7 @@ class HttpServer {
                 const std::string ATEM_START = "<atem:function_calls>";
                 const std::string ATEM_END = "</atem:function_calls>";
 
-                while (!parse_buf.empty()) {
+                while (!parse_buf.empty() || (flush_all && pstate == IN_TOOL_CALL && !tool_buf.empty())) {
                     if (pstate == MG_HEADER) {
                         size_t mp = parse_buf.find(MSG_TAG);
                         if (mp != std::string::npos) {
@@ -1714,7 +1714,7 @@ class HttpServer {
             const std::string START_TC    = is_mistral ? "[TOOL_CALLS]" : "<tool_call>";
             const std::string END_TC      = is_mistral ? "[TOOL_CALLS]" : "</tool_call>";
 
-            while (!parse_buf.empty()) {
+            while (!parse_buf.empty() || (flush_all && pstate == IN_TOOL_CALL && !tool_buf.empty())) {
                 if (pstate == IN_THINK) {
                     size_t pos = parse_buf.find(END_THINK);
                     if (pos != std::string::npos) {
