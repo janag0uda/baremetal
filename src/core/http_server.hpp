@@ -1509,9 +1509,9 @@ class HttpServer {
         }
         if (turn_end_len > sys_end_len && turn_end_len <= full_prompt.size()) {
             int cp = (turn_end_len == full_prompt.size())
-                ? (int)ids.size()
+                ? ((int)ids.size() - 1) // -1 so both exact-prompt retries and follow-up turns hit the cache
                 : (int)tok.encode(full_prompt.substr(0, turn_end_len)).size();
-            if (cp > 0 && cp <= (int)ids.size()) checkpoint_hints.push_back(cp);
+            if (cp > 0 && cp < (int)ids.size()) checkpoint_hints.push_back(cp);
         }
 
         std::lock_guard<std::mutex> infer_lock(infer_mu_);
@@ -1537,10 +1537,28 @@ class HttpServer {
             }
         }
 
+        // Send SSE comments every 15s during long prefills so clients (e.g. Node undici 300s bodyTimeout) never drop the stream
+        std::atomic<bool> prefill_done{false};
+        std::thread keepalive_thr;
+        if (stream) {
+            keepalive_thr = std::thread([fd, &prefill_done]() {
+                int ticks = 0;
+                while (!prefill_done.load(std::memory_order_acquire)) {
+                    usleep(50000); // 50ms wakeup so join() is fast
+                    if (++ticks >= 300 && !prefill_done.load(std::memory_order_acquire)) { // every 15s
+                        ticks = 0;
+                        if (!send_str(fd, ": keepalive\n\n")) break;
+                    }
+                }
+            });
+        }
+
         auto tp0 = Clock::now();
         PrefillResult pf = (!images.empty() && info_.supports_vision)
             ? engine_->prefill_multimodal(ids, images, sampling)
             : engine_->prefill_cached(ids, checkpoint_hints, sampling);
+        prefill_done.store(true, std::memory_order_release);
+        if (keepalive_thr.joinable()) keepalive_thr.join();
         int32_t cur_tok = pf.first_token;
         auto tp1 = Clock::now();
         double prefill_ms = (pf.prefill_ms > 0.0) ? pf.prefill_ms : std::chrono::duration<double, std::milli>(tp1 - tp0).count();
