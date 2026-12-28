@@ -23,20 +23,26 @@ final class StudioWindowManager: NSObject, NSWindowDelegate {
 
         let rootView = StudioWindowView(llmVM: llmVM, musicVM: musicVM, initialTab: initialTab)
         let hosting = NSHostingController(rootView: rootView)
+        let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1340, height: 860),
+            contentRect: screenFrame,
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         win.title = "baremetal Studio — M1 Ultra Native Metal Engine"
         win.titlebarAppearsTransparent = true
+        win.titleVisibility = .hidden
         win.backgroundColor = NSColor(red: 0.055, green: 0.06, blue: 0.075, alpha: 1.0)
         win.minSize = NSSize(width: 1080, height: 720)
+        win.collectionBehavior = [.fullScreenPrimary]
         win.contentViewController = hosting
         win.delegate = self
-        win.center()
         win.isReleasedWhenClosed = false
+        if !win.setFrameUsingName("BaremetalStudioWindowV2") {
+            win.setFrame(screenFrame, display: true)
+        }
+        win.setFrameAutosaveName("BaremetalStudioWindowV2")
         window = win
 
         NSApp.setActivationPolicy(.regular)
@@ -156,7 +162,7 @@ struct StudioWindowView: View {
 
             // Live Dual Engine Controls
             engineStatusPill(
-                label: "LLM :\(llmVM.port)",
+                label: "LLM :\(String(llmVM.port))",
                 sublabel: llmVM.isOnline ? (llmVM.health?.arch_label ?? llmVM.health?.model) : nil,
                 online: llmVM.isOnline,
                 transitioning: llmVM.isTransitioning,
@@ -168,7 +174,7 @@ struct StudioWindowView: View {
             }
 
             engineStatusPill(
-                label: "ACE-Music :\(musicVM.port)",
+                label: "ACE-Music :\(String(musicVM.port))",
                 sublabel: nil,
                 online: musicVM.isOnline,
                 transitioning: musicVM.isTransitioning,
@@ -179,8 +185,9 @@ struct StudioWindowView: View {
                 if musicVM.isOnline { musicVM.stopMusicServer() } else { musicVM.startMusicServer() }
             }
         }
-        .padding(.horizontal, 18)
-        .padding(.top, 12)
+        .padding(.leading, 80)
+        .padding(.trailing, 18)
+        .padding(.top, 10)
         .padding(.bottom, 10)
         .background(Color(red: 0.07, green: 0.075, blue: 0.095))
     }
@@ -200,7 +207,7 @@ struct StudioWindowView: View {
             .background(active ? Color.white : Color.clear)
             .cornerRadius(6.5)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(BMInteractiveButtonStyle())
     }
 
     private func engineStatusPill(label: String, sublabel: String?, online: Bool, transitioning: Bool, busy: Bool, status: String, accent: Color, toggle: @escaping () -> Void) -> some View {
@@ -234,7 +241,7 @@ struct StudioWindowView: View {
             .overlay(RoundedRectangle(cornerRadius: 8).stroke((online || transitioning) ? accent.opacity(0.45) : BMTheme.border, lineWidth: 1))
             .cornerRadius(8)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(BMInteractiveButtonStyle())
         .disabled(transitioning)
         .help(online ? "Click to unload \(label) model & free GPU/RAM (keeps app running)" : "Click to start \(label)")
     }
@@ -308,7 +315,7 @@ struct MusicStudioWorkspace: View {
                                 .background(Color(red: 1.0, green: 0.55, blue: 0.25))
                                 .cornerRadius(7)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(BMInteractiveButtonStyle())
                         .disabled(vm.isTransitioning)
                     }
                     .padding(11)
@@ -355,7 +362,7 @@ struct MusicStudioWorkspace: View {
                                 .background(BMTheme.red.opacity(0.14))
                                 .cornerRadius(5)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(BMInteractiveButtonStyle())
                         .disabled(vm.isTransitioning)
                         .help("Unload ACE-Music model & free ~8.3 GB RAM (keeps app running)")
                     }
@@ -382,7 +389,7 @@ struct MusicStudioWorkspace: View {
                                 .background(BMTheme.accent.opacity(0.12))
                                 .cornerRadius(6)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(BMInteractiveButtonStyle())
                     }
 
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -409,7 +416,7 @@ struct MusicStudioWorkspace: View {
                                     .overlay(RoundedRectangle(cornerRadius: 8).stroke(bp.accent.opacity(0.32), lineWidth: 1))
                                     .cornerRadius(8)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(BMInteractiveButtonStyle())
                             }
                         }
                     }
@@ -465,7 +472,7 @@ struct MusicStudioWorkspace: View {
                                         .background(Color.white.opacity(0.05))
                                         .cornerRadius(5)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(BMInteractiveButtonStyle())
                             }
                         }
                     }
@@ -500,7 +507,7 @@ struct MusicStudioWorkspace: View {
                                             .background(BMTheme.accent.opacity(0.10))
                                             .cornerRadius(5)
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(BMInteractiveButtonStyle())
                                 }
                             }
                         }
@@ -605,46 +612,39 @@ struct MusicStudioWorkspace: View {
                             }
 
                             // Key & Time Signature
-                            HStack(spacing: 8) {
+                            HStack(alignment: .top, spacing: 8) {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text("Key / Scale")
                                         .font(.system(size: 10))
                                         .foregroundColor(BMTheme.textMuted)
-                                    Picker("", selection: $vm.keyscale) {
-                                        ForEach(AirahPresets.keys, id: \.self) { k in
-                                            Text(k.isEmpty ? "Auto" : k).tag(k)
-                                        }
-                                    }
-                                    .labelsHidden()
-                                    .controlSize(.small)
+                                    BMSelectDropdown(
+                                        selection: $vm.keyscale,
+                                        options: AirahPresets.keys.map { BMSelectOption(value: $0, label: $0.isEmpty ? "Auto" : $0) },
+                                        compact: true
+                                    )
                                 }
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text("Time Sig")
                                         .font(.system(size: 10))
                                         .foregroundColor(BMTheme.textMuted)
-                                    Picker("", selection: $vm.timesignature) {
-                                        ForEach(AirahPresets.timeSignatures, id: \.self) { ts in
-                                            Text(ts.isEmpty ? "Auto" : ts).tag(ts)
-                                        }
-                                    }
-                                    .labelsHidden()
-                                    .controlSize(.small)
+                                    BMSelectDropdown(
+                                        selection: $vm.timesignature,
+                                        options: AirahPresets.timeSignatures.map { BMSelectOption(value: $0, label: $0.isEmpty ? "Auto" : $0) },
+                                        compact: true
+                                    )
                                 }
                             }
 
                             // Language
-                            HStack {
+                            VStack(alignment: .leading, spacing: 3) {
                                 Text("Vocal Language")
-                                    .font(.system(size: 11, weight: .medium))
-                                Spacer()
-                                Picker("", selection: $vm.language) {
-                                    ForEach(AirahPresets.languages, id: \.code) { l in
-                                        Text(l.label).tag(l.code)
-                                    }
-                                }
-                                .labelsHidden()
-                                .frame(width: 155)
-                                .controlSize(.small)
+                                    .font(.system(size: 10))
+                                    .foregroundColor(BMTheme.textMuted)
+                                BMSelectDropdown(
+                                    selection: $vm.language,
+                                    options: AirahPresets.languages.map { BMSelectOption(value: $0.code, label: $0.label) },
+                                    compact: true
+                                )
                             }
 
                             // Seed
@@ -664,7 +664,7 @@ struct MusicStudioWorkspace: View {
                                     Image(systemName: "dice.fill")
                                         .font(.system(size: 11))
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(BMInteractiveButtonStyle())
                                 .foregroundColor(BMTheme.accent)
                             }
                         }
@@ -674,18 +674,15 @@ struct MusicStudioWorkspace: View {
                     studioCard("ENGINE & DIT DIFFUSION", icon: "slider.horizontal.3") {
                         VStack(spacing: 10) {
                             // Loop Depth
-                            HStack {
+                            VStack(alignment: .leading, spacing: 4) {
                                 Text("LM Loop Depth")
-                                    .font(.system(size: 11, weight: .medium))
-                                Spacer()
-                                Picker("", selection: $vm.loopDepth) {
-                                    Text("1 (Fast)").tag(1)
-                                    Text("2 (Default)").tag(2)
-                                    Text("3 (Deep)").tag(3)
-                                }
-                                .pickerStyle(.segmented)
-                                .frame(width: 190)
-                                .controlSize(.small)
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundColor(BMTheme.textMuted)
+                                BMSegmentedControl(selection: $vm.loopDepth, options: [
+                                    BMSelectOption(value: 1, label: "1 (Fast)"),
+                                    BMSelectOption(value: 2, label: "2 (Default)"),
+                                    BMSelectOption(value: 3, label: "3 (Deep)"),
+                                ])
                             }
 
                             // Streaming vs Whole-Song + ABC toggle
@@ -702,20 +699,16 @@ struct MusicStudioWorkspace: View {
                             }
 
                             // Sampler
-                            HStack {
+                            VStack(alignment: .leading, spacing: 4) {
                                 Text("ODE Sampler")
-                                    .font(.system(size: 11, weight: .medium))
-                                Spacer()
-                                Picker("", selection: $vm.sampler) {
-                                    Text("AB3 (15)").tag("ab3")
-                                    Text("Euler16").tag("euler16")
-                                    Text("Euler50").tag("euler50")
-                                    Text("Euler").tag("euler")
-                                }
-                                .pickerStyle(.segmented)
-                                .frame(width: 225)
-                                .controlSize(.small)
-                                .onChange(of: vm.sampler) { _, v in
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundColor(BMTheme.textMuted)
+                                BMSegmentedControl(selection: $vm.sampler, options: [
+                                    BMSelectOption(value: "ab3", label: "AB3"),
+                                    BMSelectOption(value: "euler16", label: "Euler16"),
+                                    BMSelectOption(value: "euler50", label: "Euler50"),
+                                    BMSelectOption(value: "euler", label: "Euler"),
+                                ]) { v in
                                     if v == "ab3" { vm.ditSteps = 15 }
                                     else if v == "euler16" { vm.ditSteps = 16 }
                                     else if v == "euler50" { vm.ditSteps = 50 }
@@ -757,14 +750,12 @@ struct MusicStudioWorkspace: View {
                                     Text("Window Overlap Redo")
                                         .font(.system(size: 11, weight: .medium))
                                     Spacer()
-                                    Picker("", selection: $vm.redoFrames) {
-                                        Text("12").tag(12)
-                                        Text("16").tag(16)
-                                        Text("32").tag(32)
-                                    }
-                                    .pickerStyle(.segmented)
-                                    .frame(width: 140)
-                                    .controlSize(.small)
+                                    BMSegmentedControl(selection: $vm.redoFrames, options: [
+                                        BMSelectOption(value: 12, label: "12"),
+                                        BMSelectOption(value: 16, label: "16"),
+                                        BMSelectOption(value: 32, label: "32"),
+                                    ])
+                                    .frame(width: 150)
                                 }
                             }
                         }
@@ -774,16 +765,14 @@ struct MusicStudioWorkspace: View {
                     DisclosureGroup(isExpanded: $showSamplingControls) {
                         VStack(spacing: 10) {
                             HStack {
-                                Picker("", selection: $activeSamplingStage) {
-                                    Text("Plan").tag(0)
-                                    Text("ABC").tag(1)
-                                    Text("Music").tag(2)
-                                }
-                                .pickerStyle(.segmented)
-                                .controlSize(.small)
+                                BMSegmentedControl(selection: $activeSamplingStage, options: [
+                                    BMSelectOption(value: 0, label: "Plan"),
+                                    BMSelectOption(value: 1, label: "ABC"),
+                                    BMSelectOption(value: 2, label: "Music"),
+                                ])
                                 Button("Reset") { vm.resetSamplingDefaults() }
                                     .font(.system(size: 10, weight: .semibold))
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(BMInteractiveButtonStyle())
                                     .foregroundColor(BMTheme.accent)
                             }
 
@@ -854,7 +843,7 @@ struct MusicStudioWorkspace: View {
                             .background(BMTheme.red.opacity(0.88))
                             .cornerRadius(10)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(BMInteractiveButtonStyle())
                     } else {
                         Button(action: { vm.generate() }) {
                             HStack(spacing: 8) {
@@ -875,7 +864,7 @@ struct MusicStudioWorkspace: View {
                             .cornerRadius(10)
                             .opacity(vm.isOnline && vm.health?.status == "ready" ? 1.0 : 0.45)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(BMInteractiveButtonStyle())
                     }
                 }
             }
@@ -899,7 +888,7 @@ struct MusicStudioWorkspace: View {
                             .background(rightTab == t ? Color.white.opacity(0.10) : Color.clear)
                             .cornerRadius(6)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(BMInteractiveButtonStyle())
                 }
             }
             .padding(8)
@@ -931,7 +920,7 @@ struct MusicStudioWorkspace: View {
                             .font(.system(size: 9.5, weight: .semibold))
                             .foregroundColor(BMTheme.accent)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(BMInteractiveButtonStyle())
                 }
                 if vm.tracks.isEmpty {
                     VStack(spacing: 8) {
@@ -976,7 +965,7 @@ struct MusicStudioWorkspace: View {
                         .font(.system(size: 24))
                         .foregroundColor(isActive ? Color(red: 1.0, green: 0.52, blue: 0.24) : BMTheme.accent)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(BMInteractiveButtonStyle())
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(track.title)
@@ -1003,16 +992,17 @@ struct MusicStudioWorkspace: View {
                 Spacer()
                 Button(action: { vm.revealInFinder(track) }) {
                     Image(systemName: "folder").font(.system(size: 10.5)).foregroundColor(BMTheme.textMuted)
-                }.buttonStyle(.plain).help("Reveal in Finder")
+                }.buttonStyle(BMInteractiveButtonStyle()).help("Reveal in Finder")
                 Button(action: { vm.deleteTrack(track) }) {
                     Image(systemName: "trash").font(.system(size: 10.5)).foregroundColor(BMTheme.red.opacity(0.75))
-                }.buttonStyle(.plain).help("Delete track")
+                }.buttonStyle(BMInteractiveButtonStyle()).help("Delete track")
             }
         }
         .padding(10)
         .background(isSelected ? Color.white.opacity(0.07) : BMTheme.card)
         .overlay(RoundedRectangle(cornerRadius: 9).stroke(isActive ? Color(red: 1.0, green: 0.52, blue: 0.24).opacity(0.6) : BMTheme.border, lineWidth: 1))
         .cornerRadius(9)
+        .contentShape(Rectangle())
         .onTapGesture {
             vm.selectedTrack = track
             vm.activePlanMeta = track.metadata
@@ -1096,7 +1086,7 @@ struct MusicStudioWorkspace: View {
                     }
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundColor(BMTheme.accent)
-                    .buttonStyle(.plain)
+                    .buttonStyle(BMInteractiveButtonStyle())
                 }
                 .padding(.horizontal, 12)
                 .padding(.top, 10)
@@ -1202,7 +1192,7 @@ struct MusicStudioWorkspace: View {
             .background(Color.white.opacity(0.07))
             .cornerRadius(5)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(BMInteractiveButtonStyle())
     }
 }
 
@@ -1248,7 +1238,7 @@ struct StudioTransportDeck: View {
                     .background(Color.white)
                     .clipShape(Circle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(BMInteractiveButtonStyle())
 
             // Active Track Info
             VStack(alignment: .leading, spacing: 2) {
@@ -1401,7 +1391,7 @@ struct LLMDashboardWorkspace: View {
                     // Model Switcher & Server Settings
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text("MODEL SWITCHER & SETTINGS (:\(vm.port))")
+                            Text("MODEL SWITCHER & SETTINGS (:\(String(vm.port)))")
                                 .font(.system(size: 10, weight: .bold, design: .monospaced))
                                 .foregroundColor(BMTheme.textMuted)
                             Spacer()
@@ -1420,50 +1410,50 @@ struct LLMDashboardWorkspace: View {
                                     .font(.system(size: 10, weight: .semibold))
                                     .foregroundColor(BMTheme.accent)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(BMInteractiveButtonStyle())
                         }
 
                         ModelDropdownSelector(vm: vm, compact: false)
 
                         HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 3) {
+                            VStack(alignment: .leading, spacing: 4) {
                                 Text("Context Window").font(.system(size: 10)).foregroundColor(BMTheme.textMuted)
-                                Picker("", selection: $vm.maxCtx) {
-                                    Text("16K").tag(16384)
-                                    Text("32K").tag(32768)
-                                    Text("64K").tag(65536)
-                                    Text("128K").tag(131072)
-                                }
-                                .pickerStyle(.segmented)
-                                .controlSize(.small)
+                                BMSegmentedControl(selection: $vm.maxCtx, options: [
+                                    BMSelectOption(value: 16384, label: "16K"),
+                                    BMSelectOption(value: 32768, label: "32K"),
+                                    BMSelectOption(value: 65536, label: "64K"),
+                                    BMSelectOption(value: 131072, label: "128K"),
+                                ])
                             }
                             let selArch = vm.models.first(where: { $0.id == vm.selectedModelPath })?.arch ?? ""
                             if selArch == "qwen4_exp" {
-                                VStack(alignment: .leading, spacing: 3) {
+                                VStack(alignment: .leading, spacing: 4) {
                                     Text("MTP Depth").font(.system(size: 10)).foregroundColor(BMTheme.textMuted)
-                                    Picker("", selection: $vm.mtpK) {
-                                        Text("0").tag(0); Text("2").tag(2); Text("3").tag(3); Text("4").tag(4)
-                                    }
-                                    .pickerStyle(.segmented)
-                                    .controlSize(.small)
+                                    BMSegmentedControl(selection: $vm.mtpK, options: [
+                                        BMSelectOption(value: 0, label: "0"),
+                                        BMSelectOption(value: 2, label: "2"),
+                                        BMSelectOption(value: 3, label: "3"),
+                                        BMSelectOption(value: 4, label: "4"),
+                                    ])
                                 }
                             } else if selArch == "nemochonk" {
-                                VStack(alignment: .leading, spacing: 3) {
+                                VStack(alignment: .leading, spacing: 4) {
                                     Text("MTP Depth").font(.system(size: 10)).foregroundColor(BMTheme.textMuted)
-                                    Picker("", selection: $vm.mtpK) {
-                                        Text("0").tag(0); Text("1").tag(1); Text("2").tag(2); Text("3").tag(3)
-                                    }
-                                    .pickerStyle(.segmented)
-                                    .controlSize(.small)
+                                    BMSegmentedControl(selection: $vm.mtpK, options: [
+                                        BMSelectOption(value: 0, label: "0"),
+                                        BMSelectOption(value: 1, label: "1"),
+                                        BMSelectOption(value: 2, label: "2"),
+                                        BMSelectOption(value: 3, label: "3"),
+                                    ])
                                 }
                             } else if selArch == "muse_glimmer" {
-                                VStack(alignment: .leading, spacing: 3) {
+                                VStack(alignment: .leading, spacing: 4) {
                                     Text("DFlash 2 Block").font(.system(size: 10)).foregroundColor(BMTheme.textMuted)
-                                    Picker("", selection: $vm.dflashBlock) {
-                                        Text("Off").tag(0); Text("B=8").tag(8); Text("B=16").tag(16)
-                                    }
-                                    .pickerStyle(.segmented)
-                                    .controlSize(.small)
+                                    BMSegmentedControl(selection: $vm.dflashBlock, options: [
+                                        BMSelectOption(value: 0, label: "Off"),
+                                        BMSelectOption(value: 8, label: "B=8"),
+                                        BMSelectOption(value: 16, label: "B=16"),
+                                    ])
                                 }
                             } else if selArch == "qwen4_moe" {
                                 VStack(alignment: .leading, spacing: 4) {
@@ -1498,7 +1488,7 @@ struct LLMDashboardWorkspace: View {
                                 .background(BMTheme.accent.opacity(vm.isTransitioning ? 0.6 : 1.0))
                                 .cornerRadius(8)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(BMInteractiveButtonStyle())
                             .disabled(vm.isTransitioning)
 
                             if vm.isOnline {
@@ -1511,7 +1501,7 @@ struct LLMDashboardWorkspace: View {
                                         .background(BMTheme.red.opacity(0.14))
                                         .cornerRadius(8)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(BMInteractiveButtonStyle())
                                 .disabled(vm.isTransitioning)
                                 .help("Unload loaded model & free GPU/RAM (keeps Baremetal Studio running)")
                             }
@@ -1543,7 +1533,7 @@ struct LLMDashboardWorkspace: View {
             // Right Pane: Interactive LLM Playground
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Label("LIVE CHAT PLAYGROUND (http://127.0.0.1:\(vm.port)/v1)", systemImage: "terminal")
+                    Label("LIVE CHAT PLAYGROUND (http://127.0.0.1:\(String(vm.port))/v1)", systemImage: "terminal")
                         .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                         .foregroundColor(BMTheme.textMuted)
                     Spacer()
@@ -1595,7 +1585,7 @@ struct LLMDashboardWorkspace: View {
                                 .cornerRadius(8)
                         }
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(BMInteractiveButtonStyle())
                     .disabled(!vm.isReady || vm.quickBusy)
                 }
             }
@@ -1638,7 +1628,7 @@ struct LLMDashboardWorkspace: View {
                             .background(BMTheme.red.opacity(0.14))
                             .cornerRadius(5)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(BMInteractiveButtonStyle())
                     .disabled(vm.isTransitioning)
                     .help("Unload loaded model & free GPU/RAM (keeps Baremetal Studio running)")
                 }
@@ -1647,7 +1637,7 @@ struct LLMDashboardWorkspace: View {
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundColor(BMTheme.accent)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(BMInteractiveButtonStyle())
                 HStack(spacing: 5) {
                     if vm.isTransitioning || vm.health?.busy == true || vm.health?.status == "loading" || vm.health?.status == "warming" {
                         ProgressView().controlSize(.mini).scaleEffect(0.65).frame(width: 9, height: 9)
@@ -1750,6 +1740,6 @@ struct LLMDashboardWorkspace: View {
                 .background(Color.white.opacity(0.07))
                 .cornerRadius(7)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(BMInteractiveButtonStyle())
     }
 }

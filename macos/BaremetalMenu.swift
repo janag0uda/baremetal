@@ -903,6 +903,155 @@ enum BMTheme {
 
 // MARK: - Popover UI
 
+// MARK: - Full-Cell Interactive ButtonStyle + Pure SwiftUI Dropdown & Segmented Controls
+
+struct BMInteractiveButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        BMInteractiveButtonBody(configuration: configuration)
+    }
+}
+
+private struct BMInteractiveButtonBody: View {
+    let configuration: ButtonStyle.Configuration
+    @State private var hovering = false
+
+    var body: some View {
+        configuration.label
+            .contentShape(Rectangle())
+            .brightness(hovering && !configuration.isPressed ? 0.05 : 0)
+            .opacity(configuration.isPressed ? 0.82 : 1.0)
+            .scaleEffect(configuration.isPressed ? 0.985 : 1.0)
+            .animation(.easeOut(duration: 0.10), value: configuration.isPressed)
+            .animation(.easeOut(duration: 0.12), value: hovering)
+            .onHover { isOver in
+                hovering = isOver
+                if isOver { NSCursor.pointingHand.push() } else { NSCursor.pop() }
+            }
+    }
+}
+
+struct BMSelectOption<T: Hashable>: Identifiable {
+    let value: T
+    let label: String
+    var id: T { value }
+}
+
+struct BMSelectDropdown<T: Hashable>: View {
+    @Binding var selection: T
+    let options: [BMSelectOption<T>]
+    var compact: Bool = false
+    var onSelect: ((T) -> Void)? = nil
+    @State private var isExpanded: Bool = false
+
+    private var currentLabel: String {
+        options.first(where: { $0.value == selection })?.label ?? "Select"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Button(action: {
+                withAnimation(.easeInOut(duration: 0.13)) { isExpanded.toggle() }
+            }) {
+                HStack(spacing: 5) {
+                    Text(currentLabel)
+                        .font(.system(size: compact ? 10.5 : 11, weight: .medium))
+                        .foregroundColor(BMTheme.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundColor(BMTheme.accent)
+                }
+                .padding(.horizontal, compact ? 7 : 9)
+                .padding(.vertical, compact ? 4.5 : 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.white.opacity(0.07))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(isExpanded ? BMTheme.accent.opacity(0.75) : BMTheme.border, lineWidth: 1)
+                )
+                .cornerRadius(6)
+            }
+            .buttonStyle(BMInteractiveButtonStyle())
+
+            if isExpanded {
+                let list = VStack(alignment: .leading, spacing: 1) {
+                    ForEach(options) { opt in
+                        let sel = (opt.value == selection)
+                        Button(action: {
+                            selection = opt.value
+                            onSelect?(opt.value)
+                            withAnimation(.easeInOut(duration: 0.11)) { isExpanded = false }
+                        }) {
+                            HStack(spacing: 5) {
+                                Image(systemName: sel ? "checkmark" : "")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .foregroundColor(BMTheme.accent)
+                                    .frame(width: 10)
+                                Text(opt.label)
+                                    .font(.system(size: compact ? 10 : 11, weight: sel ? .semibold : .regular))
+                                    .foregroundColor(BMTheme.textPrimary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 2)
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 4.5)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(sel ? BMTheme.accent.opacity(0.20) : Color.clear)
+                            .cornerRadius(4)
+                        }
+                        .buttonStyle(BMInteractiveButtonStyle())
+                    }
+                }
+                Group {
+                    if options.count > 7 {
+                        ScrollView { list }.frame(maxHeight: 170)
+                    } else {
+                        list
+                    }
+                }
+                .padding(4)
+                .background(Color(red: 0.08, green: 0.085, blue: 0.105))
+                .overlay(RoundedRectangle(cornerRadius: 7).stroke(BMTheme.accent.opacity(0.45), lineWidth: 1))
+                .cornerRadius(7)
+            }
+        }
+    }
+}
+
+struct BMSegmentedControl<T: Hashable>: View {
+    @Binding var selection: T
+    let options: [BMSelectOption<T>]
+    var onSelect: ((T) -> Void)? = nil
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options) { opt in
+                let active = (opt.value == selection)
+                Button(action: {
+                    selection = opt.value
+                    onSelect?(opt.value)
+                }) {
+                    Text(opt.label)
+                        .font(.system(size: 10.5, weight: active ? .bold : .medium, design: .monospaced))
+                        .foregroundColor(active ? .black : BMTheme.textPrimary.opacity(0.85))
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 5)
+                        .background(active ? BMTheme.accent : Color.clear)
+                        .cornerRadius(5)
+                }
+                .buttonStyle(BMInteractiveButtonStyle())
+            }
+        }
+        .padding(2)
+        .background(Color.white.opacity(0.06))
+        .overlay(RoundedRectangle(cornerRadius: 7).stroke(BMTheme.border, lineWidth: 1))
+        .cornerRadius(7)
+    }
+}
+
 // MARK: - Pure SwiftUI Model Dropdown (immune to macOS NSPopUpButton / NSMenu tracking bugs)
 
 struct ModelDropdownSelector: View {
@@ -960,7 +1109,7 @@ struct ModelDropdownSelector: View {
                 .cornerRadius(7)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(BMInteractiveButtonStyle())
 
             if isExpanded {
                 VStack(alignment: .leading, spacing: 2) {
@@ -999,7 +1148,7 @@ struct ModelDropdownSelector: View {
                             .cornerRadius(5)
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(BMInteractiveButtonStyle())
                     }
                 }
                 .padding(5)
@@ -1219,7 +1368,7 @@ struct BaremetalPopoverView: View {
                             .background(BMTheme.accent)
                             .cornerRadius(6)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(BMInteractiveButtonStyle())
                     .disabled(!vm.isReady || vm.quickBusy)
                 }
                 if !vm.quickReply.isEmpty {
@@ -1276,7 +1425,7 @@ struct BaremetalPopoverView: View {
                     .foregroundColor(vm.isOnline ? Color(red: 1.0, green: 0.48, blue: 0.48) : .black)
                     .cornerRadius(6)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(BMInteractiveButtonStyle())
                 .disabled(vm.isTransitioning)
                 .help(vm.isOnline ? "Unload loaded model & pause Auto-Restart to free GPU/RAM (keeps app running)" : "Load selected model on baremetal")
             }
@@ -1299,12 +1448,12 @@ struct BaremetalPopoverView: View {
                                 .background(Color.white.opacity(0.06))
                                 .cornerRadius(5)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(BMInteractiveButtonStyle())
                         .help("Rescan ~/.mlx-serve/models")
                     }
 
                     let selectedArch = vm.models.first(where: { $0.id == vm.selectedModelPath })?.arch ?? "qwen4_moe"
-                    HStack(spacing: 10) {
+                    HStack(alignment: .top, spacing: 8) {
                         if selectedArch == "qwen4_moe" {
                             Toggle("PLE RAM", isOn: $vm.pleRam)
                                 .toggleStyle(.checkbox)
@@ -1313,57 +1462,58 @@ struct BaremetalPopoverView: View {
                                 .toggleStyle(.checkbox)
                                 .font(.system(size: 10.5))
                         } else if selectedArch == "muse_glimmer" {
-                            HStack(spacing: 4) {
+                            VStack(alignment: .leading, spacing: 3) {
                                 Text("DFlash2")
-                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                                     .foregroundColor(BMTheme.textMuted)
-                                Picker("DFlash2", selection: $vm.dflashBlock) {
-                                    Text("Off").tag(0)
-                                    Text("B=8").tag(8)
-                                    Text("B=16").tag(16)
-                                }
-                                .labelsHidden()
-                                .frame(width: 72)
+                                BMSelectDropdown(selection: $vm.dflashBlock, options: [
+                                    BMSelectOption(value: 0, label: "Off"),
+                                    BMSelectOption(value: 8, label: "B=8"),
+                                    BMSelectOption(value: 16, label: "B=16"),
+                                ], compact: true)
+                                .frame(width: 82)
                             }
                         } else if selectedArch == "nemochonk" {
-                            HStack(spacing: 4) {
+                            VStack(alignment: .leading, spacing: 3) {
                                 Text("MTP")
-                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                                     .foregroundColor(BMTheme.textMuted)
-                                Picker("MTP", selection: $vm.mtpK) {
-                                    Text("Off").tag(0)
-                                    Text("K=1").tag(1)
-                                    Text("K=2").tag(2)
-                                    Text("K=3").tag(3)
-                                }
-                                .labelsHidden()
-                                .frame(width: 68)
+                                BMSelectDropdown(selection: $vm.mtpK, options: [
+                                    BMSelectOption(value: 0, label: "Off"),
+                                    BMSelectOption(value: 1, label: "K=1"),
+                                    BMSelectOption(value: 2, label: "K=2"),
+                                    BMSelectOption(value: 3, label: "K=3"),
+                                ], compact: true)
+                                .frame(width: 78)
                             }
                         } else {
-                            HStack(spacing: 4) {
+                            VStack(alignment: .leading, spacing: 3) {
                                 Text("MTP")
-                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                                     .foregroundColor(BMTheme.textMuted)
-                                Picker("MTP", selection: $vm.mtpK) {
-                                    Text("Off").tag(0)
-                                    Text("K=1").tag(1)
-                                    Text("K=2").tag(2)
-                                    Text("K=3").tag(3)
-                                    Text("K=4").tag(4)
-                                }
-                                .labelsHidden()
-                                .frame(width: 68)
+                                BMSelectDropdown(selection: $vm.mtpK, options: [
+                                    BMSelectOption(value: 0, label: "Off"),
+                                    BMSelectOption(value: 1, label: "K=1"),
+                                    BMSelectOption(value: 2, label: "K=2"),
+                                    BMSelectOption(value: 3, label: "K=3"),
+                                    BMSelectOption(value: 4, label: "K=4"),
+                                ], compact: true)
+                                .frame(width: 78)
                             }
                         }
                         Spacer()
-                        Picker("CTX", selection: $vm.maxCtx) {
-                            Text("16K").tag(16384)
-                            Text("32K").tag(32768)
-                            Text("64K").tag(65536)
-                            Text("128K").tag(131072)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("CTX")
+                                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                .foregroundColor(BMTheme.textMuted)
+                            BMSelectDropdown(selection: $vm.maxCtx, options: [
+                                BMSelectOption(value: 16384, label: "16K"),
+                                BMSelectOption(value: 32768, label: "32K"),
+                                BMSelectOption(value: 65536, label: "64K"),
+                                BMSelectOption(value: 131072, label: "128K"),
+                            ], compact: true)
+                            .frame(width: 82)
                         }
-                        .labelsHidden()
-                        .frame(width: 72)
                     }
                     .foregroundColor(BMTheme.textPrimary)
 
@@ -1377,7 +1527,7 @@ struct BaremetalPopoverView: View {
                                 .foregroundColor(.black)
                                 .cornerRadius(7)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(BMInteractiveButtonStyle())
                         .disabled(vm.isTransitioning)
 
                         Button(action: { vm.unloadModel() }) {
@@ -1389,7 +1539,7 @@ struct BaremetalPopoverView: View {
                                 .foregroundColor(Color(red: 1.0, green: 0.48, blue: 0.48))
                                 .cornerRadius(7)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(BMInteractiveButtonStyle())
                         .disabled(!vm.isOnline || vm.isTransitioning)
                         .help("Unload loaded model & free GPU/RAM (keeps app running)")
                     }
@@ -1434,7 +1584,7 @@ struct BaremetalPopoverView: View {
                                                startPoint: .leading, endPoint: .trailing))
                     .cornerRadius(6)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(BMInteractiveButtonStyle())
 
                 footerBtn("Studio", icon: "macwindow") {
                     StudioWindowManager.shared.open(llmVM: vm, musicVM: musicVM, initialTab: .llm)
@@ -1451,7 +1601,7 @@ struct BaremetalPopoverView: View {
                         .background(Color.white.opacity(0.06))
                         .cornerRadius(6)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(BMInteractiveButtonStyle())
                 .help("Quit BaremetalMenu App (leaves running models loaded)")
             }
         }
@@ -1520,7 +1670,7 @@ struct BaremetalPopoverView: View {
                 .background(Color.white.opacity(0.07))
                 .cornerRadius(6)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(BMInteractiveButtonStyle())
     }
 }
 
