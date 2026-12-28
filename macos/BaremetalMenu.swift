@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Darwin
 import Foundation
 import SwiftUI
@@ -388,7 +389,7 @@ final class BaremetalViewModel: ObservableObject {
 
     func pollOnce() async {
         // Never mutate @Published state while a macOS menu/Picker dropdown is tracking!
-        if RunLoop.current.currentMode == .eventTracking { return }
+        if RunLoop.main.currentMode == .eventTracking { return }
 
         let mem = readUnifiedMemory()
         if abs(mem.usedGB - memory.usedGB) >= 0.1 || abs(mem.wiredGB - memory.wiredGB) >= 0.1 || abs(mem.totalGB - memory.totalGB) >= 0.1 {
@@ -1452,11 +1453,87 @@ final class BaremetalAppState {
 
 final class BaremetalAppDelegate: NSObject, NSApplicationDelegate {
     private var observers: [NSObjectProtocol] = []
+    private var statusItem: NSStatusItem?
+    private var popover: NSPopover?
+    private var cancellables: Set<AnyCancellable> = []
+    private var lastStatusTitle: String = ""
+    private var lastStatusOnline: Bool? = nil
 
     @MainActor
     func openStudio(_ tab: StudioTab = .music) {
+        popover?.performClose(nil)
         let s = BaremetalAppState.shared
         StudioWindowManager.shared.open(llmVM: s.llmVM, musicVM: s.musicVM, initialTab: tab)
+    }
+
+    @MainActor
+    private func setupStatusItem() {
+        let s = BaremetalAppState.shared
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let btn = item.button {
+            btn.target = self
+            btn.action = #selector(togglePopover(_:))
+            btn.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            btn.imagePosition = .imageLeading
+            btn.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold)
+        }
+        statusItem = item
+
+        let pop = NSPopover()
+        pop.behavior = .transient
+        pop.animates = true
+        let hosting = NSHostingController(rootView: BaremetalPopoverView(vm: s.llmVM, musicVM: s.musicVM))
+        pop.contentViewController = hosting
+        popover = pop
+
+        updateStatusButton()
+        s.llmVM.objectWillChange
+            .merge(with: s.musicVM.objectWillChange)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in self?.updateStatusButton() }
+            }
+            .store(in: &cancellables)
+    }
+
+    @MainActor
+    private func updateStatusButton() {
+        guard let btn = statusItem?.button else { return }
+        let s = BaremetalAppState.shared
+        let online = s.llmVM.isOnline || s.musicVM.isOnline
+        let label: String
+        if s.musicVM.isGenerating {
+            label = " ♪ \(s.musicVM.currentStage.uppercased())"
+        } else if s.llmVM.isOnline {
+            label = " \(s.llmVM.menuBarLabel)"
+        } else if s.musicVM.isOnline {
+            label = " ♪ ACE"
+        } else {
+            label = " \(s.llmVM.menuBarLabel)"
+        }
+        if label != lastStatusTitle {
+            btn.title = label
+            lastStatusTitle = label
+        }
+        if online != lastStatusOnline {
+            let sym = online ? "bolt.fill" : "bolt.slash"
+            let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+            btn.image = NSImage(systemSymbolName: sym, accessibilityDescription: "baremetal")?.withSymbolConfiguration(cfg)
+            lastStatusOnline = online
+        }
+    }
+
+    @MainActor
+    @objc private func togglePopover(_ sender: Any?) {
+        guard let pop = popover, let btn = statusItem?.button else { return }
+        if pop.isShown {
+            pop.performClose(sender)
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+            pop.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
+            pop.contentViewController?.view.window?.makeKey()
+            triggerRefresh()
+        }
     }
 
     private func triggerRefresh() {
@@ -1472,6 +1549,7 @@ final class BaremetalAppDelegate: NSObject, NSApplicationDelegate {
             if let icon = BaremetalAppState.appIcon {
                 NSApp.applicationIconImage = icon
             }
+            self.setupStatusItem()
         }
         let nc = NotificationCenter.default
         observers.append(nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
@@ -1496,28 +1574,8 @@ final class BaremetalAppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct BaremetalMenuApp: App {
     @NSApplicationDelegateAdaptor(BaremetalAppDelegate.self) var appDelegate
-    @ObservedObject private var vm = BaremetalAppState.shared.llmVM
-    @ObservedObject private var musicVM = BaremetalAppState.shared.musicVM
 
     var body: some Scene {
-        MenuBarExtra {
-            BaremetalPopoverView(vm: vm, musicVM: musicVM)
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: (vm.isOnline || musicVM.isOnline) ? "bolt.fill" : "bolt.slash")
-                Text(menuLabel)
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-            }
-        }
-        .menuBarExtraStyle(.window)
-    }
-
-    private var menuLabel: String {
-        if musicVM.isGenerating {
-            return "♪ \(musicVM.currentStage.uppercased())"
-        }
-        if vm.isOnline { return vm.menuBarLabel }
-        if musicVM.isOnline { return "♪ ACE" }
-        return vm.menuBarLabel
+        Settings { EmptyView() }
     }
 }
