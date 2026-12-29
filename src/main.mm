@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -155,6 +156,10 @@ static void print_usage(const char* prog) {
         "  --kv <dtype>        KV cache precision: fp16 (default) or int8\n"
         "  --dflash <dir>      DFlash 2 drafter dir (auto-enabled if RadixArk/Qwen4-35B-A3B-Dflash2 exists)\n"
         "  --no-dflash         Disable DFlash 2 speculative decoding\n"
+        "  --tree              Enable DFlash 2 8-node best-first tree verification (Muse-Glimmer)\n"
+        "  --no-tree           Use linear chain DFlash 2 verification (default for 8-bit oQ8e)\n"
+        "  --prefix-cache <d>  Persist KV/prefix checkpoints to directory <d> across restarts\n"
+        "  --no-prefix-cache   Disable default on-disk prefix cache in --serve mode\n"
         "\nQwen3.8-Flash-Next options:\n"
         "  --mtp <k>           MTP speculative draft depth (default: 3, 0 = disabled)\n"
         "  --no-engram         Disable SSD Engram table lookups\n"
@@ -305,6 +310,10 @@ int main(int argc, char** argv) {
         else if (!strcmp(a, "--kv") && i + 1 < argc) lopts.kv_int8 = (!strcmp(argv[++i], "int8"));
         else if (!strcmp(a, "--dflash") && i + 1 < argc) { lopts.dflash_dir = argv[++i]; dflash_disabled = false; dflash_explicit = true; }
         else if (!strcmp(a, "--no-dflash")) { dflash_disabled = true; dflash_explicit = false; lopts.dflash_dir.clear(); }
+        else if (!strcmp(a, "--tree")) lopts.use_dflash_tree = true;
+        else if (!strcmp(a, "--no-tree")) lopts.use_dflash_tree = false;
+        else if (!strcmp(a, "--prefix-cache") && i + 1 < argc) lopts.prefix_cache_dir = argv[++i];
+        else if (!strcmp(a, "--no-prefix-cache")) lopts.prefix_cache_dir = "-";
         else if (!strcmp(a, "--mtp") && i + 1 < argc) { lopts.mtp_k = atoi(argv[++i]); mtp_set = true; }
         else if (!strcmp(a, "--no-engram")) lopts.disable_engram = true;
         else if (!strcmp(a, "--warm")) { lopts.warm_pages = true; warm_set = true; }
@@ -388,6 +397,13 @@ int main(int argc, char** argv) {
     }
 
     if (serve) {
+        if (lopts.prefix_cache_dir == "-") {
+            lopts.prefix_cache_dir.clear();
+        } else if (lopts.prefix_cache_dir.empty()) {
+            mkdir((home + "/.cache").c_str(), 0755);
+            mkdir((home + "/.cache/baremetal").c_str(), 0755);
+            lopts.prefix_cache_dir = home + "/.cache/baremetal/prefix-cache";
+        }
         baremetal::ServerConfig scfg;
         scfg.host = host;
         scfg.port = port;

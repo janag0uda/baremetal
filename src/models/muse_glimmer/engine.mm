@@ -14,6 +14,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -114,9 +115,12 @@ class MuseGlimmerEngine final : public ModelEngine {
     ModelWeights w_;
     DFlash2Weights df_;
     bool has_dflash_ = false;
+    bool use_tree_ = true;
     uint32_t df_block_ = 16; // active block size (8 or 16)
     uint32_t df_min_pos_ = 0;
     std::vector<int> tap_slot_for_layer_;
+    std::string model_dir_;
+    std::string prefix_cache_dir_;
 
     QwenTokenizer tok_;
     baremetal::MetalResidency residency_;
@@ -137,11 +141,16 @@ class MuseGlimmerEngine final : public ModelEngine {
     id<MTLComputePipelineState> p_qgemm_q4_16_ = nil;
     id<MTLComputePipelineState> p_bf16_gemm_ = nil;
     id<MTLComputePipelineState> p_qk_rope_ = nil;
+    id<MTLComputePipelineState> p_qk_rope_tree_ = nil;
     id<MTLComputePipelineState> p_gqa_gated_ = nil;
+    id<MTLComputePipelineState> p_gqa_gated_tree_ = nil;
     id<MTLComputePipelineState> p_gqa_prefill_amx_ = nil;
     id<MTLComputePipelineState> p_gqa_skv1_ = nil;
+    id<MTLComputePipelineState> p_gqa_skv1_tree_ = nil;
     id<MTLComputePipelineState> p_gqa_skv1_gqa_ = nil;
     id<MTLComputePipelineState> p_gqa_skv2_ = nil;
+    id<MTLComputePipelineState> p_compact_kv_ = nil;
+    id<MTLComputePipelineState> p_compact_taps_ = nil;
     id<MTLComputePipelineState> p_swiglu_ = nil;
     id<MTLComputePipelineState> p_lm_m1_ = nil;
     id<MTLComputePipelineState> p_lm_sm_ = nil;
@@ -332,11 +341,14 @@ class MuseGlimmerEngine final : public ModelEngine {
     }
 
     // Encode target transformer forward for M tokens at [pos0 .. pos0 + M - 1].
+    // When tree_depths & tree_masks are non-null, runs DFlash 2 Tree attention!
     // Leaves final_norm(x) in buf_xn_h_ [M, H]!
     void encode_target_layers(id<MTLComputeCommandEncoder> enc,
                               uint32_t M, uint32_t pos0,
                               bool capture_taps,
-                              uint32_t tap_row_offset = 0u) {
+                              uint32_t tap_row_offset = 0u,
+                              const uint32_t* tree_depths = nullptr,
+                              const uint32_t* tree_masks = nullptr) {
         const auto& c = w_.cfg;
         uint32_t H = (uint32_t)c.hidden_size;
         uint32_t FF = (uint32_t)c.intermediate_size;
@@ -381,22 +393,43 @@ class MuseGlimmerEngine final : public ModelEngine {
             uint32_t win = use_ring ? (uint32_t)c.sliding_window : 0u;
             float theta = c.layer_rope_theta[(size_t)i];
 
-            [enc setComputePipelineState:p_qk_rope_];
-            [enc setBuffer:buf_q_raw_ offset:0 atIndex:0];
-            [enc setBuffer:buf_k_raw_ offset:0 atIndex:1];
-            [enc setBuffer:buf_v_raw_ offset:0 atIndex:2];
-            [enc setBuffer:buf_q_rot_ offset:0 atIndex:3];
-            [enc setBuffer:kv_k_[(size_t)i] offset:0 atIndex:4];
-            [enc setBuffer:kv_v_[(size_t)i] offset:0 atIndex:5];
-            [enc setBytes:&pos0 length:4 atIndex:6];
-            [enc setBytes:&cap length:4 atIndex:7];
-            [enc setBytes:&use_ring length:4 atIndex:8];
-            [enc setBytes:&theta length:4 atIndex:9];
-            [enc setBytes:&eps length:4 atIndex:10];
-            [enc setBytes:&qk_sc length:4 atIndex:11];
-            [enc setBytes:&n_kv length:4 atIndex:12];
-            [enc setBytes:&n_q length:4 atIndex:13];
-            [enc dispatchThreadgroups:MTLSizeMake(n_kv + n_q, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            const bool is_tree = (tree_depths != nullptr && tree_masks != nullptr);
+            if (is_tree) {
+                [enc setComputePipelineState:p_qk_rope_tree_];
+                [enc setBuffer:buf_q_raw_ offset:0 atIndex:0];
+                [enc setBuffer:buf_k_raw_ offset:0 atIndex:1];
+                [enc setBuffer:buf_v_raw_ offset:0 atIndex:2];
+                [enc setBuffer:buf_q_rot_ offset:0 atIndex:3];
+                [enc setBuffer:kv_k_[(size_t)i] offset:0 atIndex:4];
+                [enc setBuffer:kv_v_[(size_t)i] offset:0 atIndex:5];
+                [enc setBytes:&pos0 length:4 atIndex:6];
+                [enc setBytes:&cap length:4 atIndex:7];
+                [enc setBytes:&use_ring length:4 atIndex:8];
+                [enc setBytes:&theta length:4 atIndex:9];
+                [enc setBytes:&eps length:4 atIndex:10];
+                [enc setBytes:&qk_sc length:4 atIndex:11];
+                [enc setBytes:&n_kv length:4 atIndex:12];
+                [enc setBytes:&n_q length:4 atIndex:13];
+                [enc setBytes:tree_depths length:M * sizeof(uint32_t) atIndex:14];
+                [enc dispatchThreadgroups:MTLSizeMake(n_kv + n_q, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                [enc setComputePipelineState:p_qk_rope_];
+                [enc setBuffer:buf_q_raw_ offset:0 atIndex:0];
+                [enc setBuffer:buf_k_raw_ offset:0 atIndex:1];
+                [enc setBuffer:buf_v_raw_ offset:0 atIndex:2];
+                [enc setBuffer:buf_q_rot_ offset:0 atIndex:3];
+                [enc setBuffer:kv_k_[(size_t)i] offset:0 atIndex:4];
+                [enc setBuffer:kv_v_[(size_t)i] offset:0 atIndex:5];
+                [enc setBytes:&pos0 length:4 atIndex:6];
+                [enc setBytes:&cap length:4 atIndex:7];
+                [enc setBytes:&use_ring length:4 atIndex:8];
+                [enc setBytes:&theta length:4 atIndex:9];
+                [enc setBytes:&eps length:4 atIndex:10];
+                [enc setBytes:&qk_sc length:4 atIndex:11];
+                [enc setBytes:&n_kv length:4 atIndex:12];
+                [enc setBytes:&n_q length:4 atIndex:13];
+                [enc dispatchThreadgroups:MTLSizeMake(n_kv + n_q, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
             mem_barrier(enc);
 
             uint32_t eff_k = use_ring ? std::min<uint32_t>(pos0 + M, win) : (pos0 + M);
@@ -421,20 +454,40 @@ class MuseGlimmerEngine final : public ModelEngine {
                 [enc dispatchThreadgroups:MTLSizeMake(n_q, (M + 15u) >> 4, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             } else if (use_splitkv) {
                 uint32_t nsp = std::clamp<uint32_t>(eff_k / 256u, 8u, SPLITKV_SPLITS);
-                [enc setComputePipelineState:p_gqa_skv1_];
-                [enc setBuffer:buf_q_rot_ offset:0 atIndex:0];
-                [enc setBuffer:kv_k_[(size_t)i] offset:0 atIndex:1];
-                [enc setBuffer:kv_v_[(size_t)i] offset:0 atIndex:2];
-                [enc setBuffer:buf_part_o_ offset:0 atIndex:3];
-                [enc setBuffer:buf_part_ml_ offset:0 atIndex:4];
-                [enc setBytes:&pos0 length:4 atIndex:5];
-                [enc setBytes:&win length:4 atIndex:6];
-                [enc setBytes:&cap length:4 atIndex:7];
-                [enc setBytes:&use_ring length:4 atIndex:8];
-                [enc setBytes:&n_q length:4 atIndex:9];
-                [enc setBytes:&n_kv length:4 atIndex:10];
-                [enc setBytes:&nsp length:4 atIndex:11];
-                [enc dispatchThreadgroups:MTLSizeMake(n_q, nsp, M) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (is_tree) {
+                    [enc setComputePipelineState:p_gqa_skv1_tree_];
+                    [enc setBuffer:buf_q_rot_ offset:0 atIndex:0];
+                    [enc setBuffer:kv_k_[(size_t)i] offset:0 atIndex:1];
+                    [enc setBuffer:kv_v_[(size_t)i] offset:0 atIndex:2];
+                    [enc setBuffer:buf_part_o_ offset:0 atIndex:3];
+                    [enc setBuffer:buf_part_ml_ offset:0 atIndex:4];
+                    [enc setBytes:&pos0 length:4 atIndex:5];
+                    [enc setBytes:&win length:4 atIndex:6];
+                    [enc setBytes:&cap length:4 atIndex:7];
+                    [enc setBytes:&use_ring length:4 atIndex:8];
+                    [enc setBytes:&n_q length:4 atIndex:9];
+                    [enc setBytes:&n_kv length:4 atIndex:10];
+                    [enc setBytes:&nsp length:4 atIndex:11];
+                    [enc setBytes:&M length:4 atIndex:12];
+                    [enc setBytes:tree_masks length:M * sizeof(uint32_t) atIndex:13];
+                    [enc setBytes:tree_depths length:M * sizeof(uint32_t) atIndex:14];
+                    [enc dispatchThreadgroups:MTLSizeMake(n_q, nsp, M) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:p_gqa_skv1_];
+                    [enc setBuffer:buf_q_rot_ offset:0 atIndex:0];
+                    [enc setBuffer:kv_k_[(size_t)i] offset:0 atIndex:1];
+                    [enc setBuffer:kv_v_[(size_t)i] offset:0 atIndex:2];
+                    [enc setBuffer:buf_part_o_ offset:0 atIndex:3];
+                    [enc setBuffer:buf_part_ml_ offset:0 atIndex:4];
+                    [enc setBytes:&pos0 length:4 atIndex:5];
+                    [enc setBytes:&win length:4 atIndex:6];
+                    [enc setBytes:&cap length:4 atIndex:7];
+                    [enc setBytes:&use_ring length:4 atIndex:8];
+                    [enc setBytes:&n_q length:4 atIndex:9];
+                    [enc setBytes:&n_kv length:4 atIndex:10];
+                    [enc setBytes:&nsp length:4 atIndex:11];
+                    [enc dispatchThreadgroups:MTLSizeMake(n_q, nsp, M) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
                 mem_barrier(enc);
 
                 [enc setComputePipelineState:p_gqa_skv2_];
@@ -444,6 +497,23 @@ class MuseGlimmerEngine final : public ModelEngine {
                 [enc setBuffer:buf_att_h_ offset:0 atIndex:3];
                 [enc setBytes:&n_q length:4 atIndex:4];
                 [enc setBytes:&nsp length:4 atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(n_q, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (is_tree) {
+                [enc setComputePipelineState:p_gqa_gated_tree_];
+                [enc setBuffer:buf_q_rot_ offset:0 atIndex:0];
+                [enc setBuffer:buf_g_raw_ offset:0 atIndex:1];
+                [enc setBuffer:kv_k_[(size_t)i] offset:0 atIndex:2];
+                [enc setBuffer:kv_v_[(size_t)i] offset:0 atIndex:3];
+                [enc setBuffer:buf_att_h_ offset:0 atIndex:4];
+                [enc setBytes:&pos0 length:4 atIndex:5];
+                [enc setBytes:&win length:4 atIndex:6];
+                [enc setBytes:&cap length:4 atIndex:7];
+                [enc setBytes:&use_ring length:4 atIndex:8];
+                [enc setBytes:&n_q length:4 atIndex:9];
+                [enc setBytes:&n_kv length:4 atIndex:10];
+                [enc setBytes:&M length:4 atIndex:11];
+                [enc setBytes:tree_masks length:M * sizeof(uint32_t) atIndex:12];
+                [enc setBytes:tree_depths length:M * sizeof(uint32_t) atIndex:13];
                 [enc dispatchThreadgroups:MTLSizeMake(n_q, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 [enc setComputePipelineState:p_gqa_gated_];
@@ -891,6 +961,342 @@ class MuseGlimmerEngine final : public ModelEngine {
         }
     }
 
+    // 8-Node (or B-Node) Best-First DFlash 2 Speculative Lattice Tree Builder (< 0.08 ms on CPU!)
+    // Uses the exact Bilinear CandidateSelector conditioned on each parent node's token!
+    void build_df_tree(int32_t anchor_tok,
+                       const SamplingParams& sampling,
+                       uint32_t tree_toks[16],
+                       uint32_t tree_depths[16],
+                       int      tree_parents[16],
+                       uint32_t tree_masks[16],
+                       float    tree_edge_q[16]) const {
+        const uint32_t B = df_block_;
+        const uint32_t n_pred = B - 1u;
+        const uint32_t topk = (uint32_t)df_.cfg.selector_top_k;
+        const uint32_t rank = (uint32_t)df_.cfg.selector_rank;
+        const uint32_t* cids = (const uint32_t*)[buf_df_topi_ contents];
+        const float*    cval = (const float*)[buf_df_topv_ contents];
+        const float*    hsel = (const float*)[buf_df_sel_h_ contents];
+
+        // Exact softmax temperature (1.0 for greedy so confident chains stay deep 5-7, branching only at ambiguous slots!)
+        const bool greedy = (sampling.temperature <= 0.0f);
+        const float inv_t = greedy ? 1.0f : (1.0f / std::max(sampling.temperature, 1e-5f));
+
+        tree_toks[0] = (uint32_t)anchor_tok;
+        tree_depths[0] = 0u;
+        tree_parents[0] = -1;
+        tree_masks[0] = 1u;
+        tree_edge_q[0] = 1.0f;
+        float node_score[16];
+        node_score[0] = 1.0f;
+
+        struct Cand {
+            int parent;
+            uint32_t depth;
+            uint32_t tok;
+            float edge_q;
+            float cum_score;
+        };
+        std::vector<Cand> pool;
+        pool.reserve(64);
+        std::vector<float> ph(rank);
+        float scores[16], probs[16];
+
+        auto expand_node = [&](int u) {
+            uint32_t e = tree_depths[u]; // 0..n_pred-1 -> predicts child at depth e+1
+            if (e >= n_pred) return;
+            uint32_t prev_tok = tree_toks[u];
+            const uint16_t* p_row = df_.pred_cb_bf16.data() + (size_t)prev_tok * rank;
+            const float*    h_row = hsel + (size_t)e * rank;
+            for (uint32_t r = 0; r < rank; ++r) ph[r] = bf16_to_f32_host(p_row[r]) * h_row[r];
+
+            float mx = -1e30f;
+            for (uint32_t c = 0; c < topk; ++c) {
+                uint32_t cid = cids[e * topk + c];
+                const uint16_t* s_row = df_.succ_cb_bf16.data() + (size_t)cid * rank;
+                float dot = 0.0f;
+                for (uint32_t r = 0; r < rank; ++r) dot += ph[r] * bf16_to_f32_host(s_row[r]);
+                float sc = (cval[e * topk + c] + dot) * inv_t;
+                scores[c] = sc;
+                if (sc > mx) mx = sc;
+            }
+            float z = 0.0f;
+            for (uint32_t c = 0; c < topk; ++c) { probs[c] = std::exp(scores[c] - mx); z += probs[c]; }
+            float inv_z = 1.0f / std::max(z, 1e-12f);
+            for (uint32_t c = 0; c < topk; ++c) probs[c] *= inv_z;
+
+            // Push top-2 (greedy) or top-3 (sampled) unique children of node u into best-first pool
+            uint32_t order[16];
+            for (uint32_t c = 0; c < topk; ++c) order[c] = c;
+            uint32_t keep = std::min<uint32_t>(greedy ? 2u : 3u, topk);
+            std::partial_sort(order, order + keep, order + topk,
+                              [&](uint32_t a, uint32_t b) { return probs[a] > probs[b]; });
+            for (uint32_t k = 0; k < keep; ++k) {
+                uint32_t c = order[k];
+                uint32_t cid = cids[e * topk + c];
+                float q = probs[c];
+                pool.push_back({u, e + 1u, cid, q, node_score[u] * q});
+            }
+        };
+
+        expand_node(0);
+        for (uint32_t idx = 1u; idx < B; ++idx) {
+            int best_i = -1;
+            float best_sc = -1.0f;
+            for (int i = 0; i < (int)pool.size(); ++i) {
+                const auto& cd = pool[(size_t)i];
+                if (cd.cum_score <= best_sc) continue;
+                bool dup = false;
+                for (uint32_t prev = 1u; prev < idx; ++prev) {
+                    if (tree_parents[prev] == cd.parent && tree_toks[prev] == cd.tok) { dup = true; break; }
+                }
+                if (!dup) { best_sc = cd.cum_score; best_i = i; }
+            }
+            if (best_i < 0) {
+                // Fallback: chain off idx-1
+                tree_toks[idx] = cids[(idx - 1u) * topk];
+                tree_depths[idx] = idx;
+                tree_parents[idx] = (int)(idx - 1u);
+                tree_masks[idx] = tree_masks[idx - 1u] | (1u << idx);
+                tree_edge_q[idx] = 1e-4f;
+                node_score[idx] = 1e-4f;
+            } else {
+                Cand chosen = pool[(size_t)best_i];
+                pool.erase(pool.begin() + best_i);
+                tree_toks[idx] = chosen.tok;
+                tree_depths[idx] = chosen.depth;
+                tree_parents[idx] = chosen.parent;
+                tree_masks[idx] = tree_masks[chosen.parent] | (1u << idx);
+                tree_edge_q[idx] = chosen.edge_q;
+                node_score[idx] = chosen.cum_score;
+            }
+            expand_node((int)idx);
+        }
+    }
+
+    // Compact accepted non-contiguous tree KV slots + DFlash taps into contiguous [pos0..pos0+n_acc-1]
+    void encode_compact_tree(id<MTLComputeCommandEncoder> enc,
+                             uint32_t pos0, uint32_t n_acc, const uint32_t* acc_nodes) {
+        bool contiguous = true;
+        for (uint32_t k = 0; k < n_acc; ++k) {
+            if (acc_nodes[k] != k) { contiguous = false; break; }
+        }
+        if (contiguous || n_acc <= 1u) return;
+
+        const auto& c = w_.cfg;
+        uint32_t n_kv = (uint32_t)c.num_key_value_heads;
+        [enc setComputePipelineState:p_compact_kv_];
+        for (int i = 0; i < c.num_hidden_layers; ++i) {
+            uint32_t cap = kv_cap_[(size_t)i];
+            uint32_t use_ring = c.is_sliding[(size_t)i] ? 1u : 0u;
+            [enc setBuffer:kv_k_[(size_t)i] offset:0 atIndex:0];
+            [enc setBuffer:kv_v_[(size_t)i] offset:0 atIndex:1];
+            [enc setBytes:&pos0 length:4 atIndex:2];
+            [enc setBytes:&cap length:4 atIndex:3];
+            [enc setBytes:&use_ring length:4 atIndex:4];
+            [enc setBytes:&n_acc length:4 atIndex:5];
+            [enc setBytes:acc_nodes length:n_acc * sizeof(uint32_t) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(n_kv, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+        if (has_dflash_) {
+            uint32_t stride = 5u * (uint32_t)c.hidden_size;
+            [enc setComputePipelineState:p_compact_taps_];
+            [enc setBuffer:buf_df_taps_ offset:0 atIndex:0];
+            [enc setBytes:&stride length:4 atIndex:1];
+            [enc setBytes:&n_acc length:4 atIndex:2];
+            [enc setBytes:acc_nodes length:n_acc * sizeof(uint32_t) atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(stride, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        mem_barrier(enc);
+    }
+
+    uint64_t hash_prefix_tokens(const int32_t* toks, size_t len) const {
+        uint64_t h = 14695981039346656037ULL;
+        auto mix = [&](const void* data, size_t n) {
+            const uint8_t* p = (const uint8_t*)data;
+            for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ULL; }
+        };
+        mix(model_dir_.data(), model_dir_.size());
+        uint32_t hdr[3] = { (uint32_t)w_.cfg.num_hidden_layers, (uint32_t)has_dflash_, (uint32_t)len };
+        mix(hdr, sizeof(hdr));
+        mix(toks, len * sizeof(int32_t));
+        return h;
+    }
+
+    std::string disk_cache_path(uint64_t h) const {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "mg_pfx_%016llx.bin", (unsigned long long)h);
+        return prefix_cache_dir_ + "/" + buf;
+    }
+
+    struct DiskPrefixHeader {
+        uint64_t magic;      // 0x4D47504330303031ULL ("MGPC0001")
+        uint32_t n_tokens;
+        uint32_t df_min_pos;
+        uint32_t n_layers;
+        uint32_t n_kv;
+        uint32_t head_dim;
+        uint32_t swa_cap;
+        uint32_t df_layers;
+        uint32_t df_kv;
+        uint32_t df_cap;
+        uint32_t reserved;
+    };
+
+    void save_checkpoint_to_disk(const int32_t* tok_data, size_t len) {
+        if (prefix_cache_dir_.empty() || len < 128) return;
+        uint64_t h = hash_prefix_tokens(tok_data, len);
+        std::string path = disk_cache_path(h);
+        if (access(path.c_str(), R_OK) == 0) return; // already persisted
+
+        const auto& c = w_.cfg;
+        const size_t n_kv = (size_t)c.num_key_value_heads;
+        const size_t hd = (size_t)c.head_dim;
+        const size_t full_row_bytes = len * hd * sizeof(uint16_t);
+        size_t total_payload = 0;
+        for (int i = 0; i < c.num_hidden_layers; ++i) {
+            if (c.is_sliding[(size_t)i]) total_payload += 2 * [kv_k_[(size_t)i] length];
+            else total_payload += 2 * n_kv * full_row_bytes;
+        }
+        if (has_dflash_) {
+            for (size_t l = 0; l < df_ring_k_.size(); ++l) total_payload += 2 * [df_ring_k_[l] length];
+        }
+
+        id<MTLBuffer> stage = alloc_sh(total_payload);
+        if (!stage) return;
+
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            size_t off = 0;
+            for (int i = 0; i < c.num_hidden_layers; ++i) {
+                if (c.is_sliding[(size_t)i]) {
+                    size_t sz = [kv_k_[(size_t)i] length];
+                    [blit copyFromBuffer:kv_k_[(size_t)i] sourceOffset:0 toBuffer:stage destinationOffset:off size:sz]; off += sz;
+                    [blit copyFromBuffer:kv_v_[(size_t)i] sourceOffset:0 toBuffer:stage destinationOffset:off size:sz]; off += sz;
+                } else {
+                    size_t cap_bytes = (size_t)kv_cap_[(size_t)i] * hd * sizeof(uint16_t);
+                    for (size_t kv = 0; kv < n_kv; ++kv) {
+                        [blit copyFromBuffer:kv_k_[(size_t)i] sourceOffset:kv * cap_bytes toBuffer:stage destinationOffset:off size:full_row_bytes];
+                        off += full_row_bytes;
+                    }
+                    for (size_t kv = 0; kv < n_kv; ++kv) {
+                        [blit copyFromBuffer:kv_v_[(size_t)i] sourceOffset:kv * cap_bytes toBuffer:stage destinationOffset:off size:full_row_bytes];
+                        off += full_row_bytes;
+                    }
+                }
+            }
+            if (has_dflash_) {
+                for (size_t l = 0; l < df_ring_k_.size(); ++l) {
+                    size_t sz = [df_ring_k_[l] length];
+                    [blit copyFromBuffer:df_ring_k_[l] sourceOffset:0 toBuffer:stage destinationOffset:off size:sz]; off += sz;
+                    [blit copyFromBuffer:df_ring_v_[l] sourceOffset:0 toBuffer:stage destinationOffset:off size:sz]; off += sz;
+                }
+            }
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+        }
+
+        DiskPrefixHeader hdr{};
+        hdr.magic = 0x4D47504330303031ULL;
+        hdr.n_tokens = (uint32_t)len;
+        hdr.df_min_pos = df_min_pos_;
+        hdr.n_layers = (uint32_t)c.num_hidden_layers;
+        hdr.n_kv = (uint32_t)n_kv;
+        hdr.head_dim = (uint32_t)hd;
+        hdr.swa_cap = (uint32_t)(c.sliding_window + SWA_RING_PAD);
+        hdr.df_layers = has_dflash_ ? (uint32_t)df_ring_k_.size() : 0u;
+        hdr.df_kv = has_dflash_ ? (uint32_t)df_.cfg.num_key_value_heads : 0u;
+        hdr.df_cap = df_cap_;
+
+        std::string tmp = path + ".tmp";
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) return;
+        f.write((const char*)&hdr, sizeof(hdr));
+        f.write((const char*)tok_data, (std::streamsize)(len * sizeof(int32_t)));
+        f.write((const char*)[stage contents], (std::streamsize)total_payload);
+        f.close();
+        if (f) ::rename(tmp.c_str(), path.c_str());
+        else ::unlink(tmp.c_str());
+    }
+
+    bool try_load_checkpoint_from_disk(const std::vector<int32_t>& tokens, size_t len) {
+        if (prefix_cache_dir_.empty() || len < 128 || len >= tokens.size()) return false;
+        uint64_t h = hash_prefix_tokens(tokens.data(), len);
+        std::string path = disk_cache_path(h);
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return false;
+
+        DiskPrefixHeader hdr{};
+        f.read((char*)&hdr, sizeof(hdr));
+        const auto& c = w_.cfg;
+        if (!f || hdr.magic != 0x4D47504330303031ULL || hdr.n_tokens != (uint32_t)len ||
+            hdr.n_layers != (uint32_t)c.num_hidden_layers || hdr.n_kv != (uint32_t)c.num_key_value_heads ||
+            hdr.head_dim != (uint32_t)c.head_dim || hdr.swa_cap != (uint32_t)(c.sliding_window + SWA_RING_PAD) ||
+            hdr.df_layers != (has_dflash_ ? (uint32_t)df_ring_k_.size() : 0u)) {
+            return false;
+        }
+        std::vector<int32_t> disk_toks(len);
+        f.read((char*)disk_toks.data(), (std::streamsize)(len * sizeof(int32_t)));
+        if (!f || std::memcmp(disk_toks.data(), tokens.data(), len * sizeof(int32_t)) != 0) return false;
+
+        const size_t n_kv = (size_t)c.num_key_value_heads;
+        const size_t hd = (size_t)c.head_dim;
+        const size_t full_row_bytes = len * hd * sizeof(uint16_t);
+        size_t total_payload = 0;
+        for (int i = 0; i < c.num_hidden_layers; ++i) {
+            if (c.is_sliding[(size_t)i]) total_payload += 2 * [kv_k_[(size_t)i] length];
+            else total_payload += 2 * n_kv * full_row_bytes;
+        }
+        if (has_dflash_) {
+            for (size_t l = 0; l < df_ring_k_.size(); ++l) total_payload += 2 * [df_ring_k_[l] length];
+        }
+
+        id<MTLBuffer> stage = alloc_sh(total_payload);
+        if (!stage) return false;
+        f.read((char*)[stage contents], (std::streamsize)total_payload);
+        if (!f) return false;
+
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            size_t off = 0;
+            for (int i = 0; i < c.num_hidden_layers; ++i) {
+                if (c.is_sliding[(size_t)i]) {
+                    size_t sz = [kv_k_[(size_t)i] length];
+                    [blit copyFromBuffer:stage sourceOffset:off toBuffer:kv_k_[(size_t)i] destinationOffset:0 size:sz]; off += sz;
+                    [blit copyFromBuffer:stage sourceOffset:off toBuffer:kv_v_[(size_t)i] destinationOffset:0 size:sz]; off += sz;
+                } else {
+                    size_t cap_bytes = (size_t)kv_cap_[(size_t)i] * hd * sizeof(uint16_t);
+                    for (size_t kv = 0; kv < n_kv; ++kv) {
+                        [blit copyFromBuffer:stage sourceOffset:off toBuffer:kv_k_[(size_t)i] destinationOffset:kv * cap_bytes size:full_row_bytes];
+                        off += full_row_bytes;
+                    }
+                    for (size_t kv = 0; kv < n_kv; ++kv) {
+                        [blit copyFromBuffer:stage sourceOffset:off toBuffer:kv_v_[(size_t)i] destinationOffset:kv * cap_bytes size:full_row_bytes];
+                        off += full_row_bytes;
+                    }
+                }
+            }
+            if (has_dflash_) {
+                for (size_t l = 0; l < df_ring_k_.size(); ++l) {
+                    size_t sz = [df_ring_k_[l] length];
+                    [blit copyFromBuffer:stage sourceOffset:off toBuffer:df_ring_k_[l] destinationOffset:0 size:sz]; off += sz;
+                    [blit copyFromBuffer:stage sourceOffset:off toBuffer:df_ring_v_[l] destinationOffset:0 size:sz]; off += sz;
+                }
+            }
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+        }
+        seq_pos_ = (uint32_t)len;
+        df_min_pos_ = hdr.df_min_pos;
+        current_tokens_.assign(tokens.begin(), tokens.begin() + len);
+        save_checkpoint(tokens.data(), len); // promote into RAM ring cache too
+        return true;
+    }
+
 public:
     ~MuseGlimmerEngine() override = default;
 
@@ -900,6 +1306,12 @@ public:
         queue_ = [device_ newCommandQueue];
         max_ctx_ = std::max(1024, opts.max_ctx);
         prefill_bound_ms_ = opts.prefill_bound_ms;
+        use_tree_ = opts.use_dflash_tree;
+        model_dir_ = opts.model_dir;
+        prefix_cache_dir_ = opts.prefix_cache_dir;
+        if (!prefix_cache_dir_.empty()) {
+            mkdir(prefix_cache_dir_.c_str(), 0755);
+        }
 
         // 1. Load tokenizer
         if (!tok_.load(opts.model_dir)) {
@@ -974,11 +1386,16 @@ public:
         p_qgemm_q4_16_   = make_pso("mg_qgemm_q4_amx16");
         p_bf16_gemm_     = make_pso("mg_bf16_gemm_smallm");
         p_qk_rope_       = make_pso("mg_qk_norm_rope_store");
+        p_qk_rope_tree_  = make_pso("mg_qk_norm_rope_store_tree");
         p_gqa_gated_     = make_pso("mg_gqa_attn_gated");
+        p_gqa_gated_tree_= make_pso("mg_gqa_attn_gated_tree");
         p_gqa_prefill_amx_ = make_pso("mg_gqa_prefill_amx");
         p_gqa_skv1_      = make_pso("mg_gqa_splitkv_stage1");
+        p_gqa_skv1_tree_ = make_pso("mg_gqa_splitkv_stage1_tree");
         p_gqa_skv1_gqa_  = make_pso("mg_gqa_splitkv_gqa_stage1");
         p_gqa_skv2_      = make_pso("mg_gqa_splitkv_reduce");
+        p_compact_kv_    = make_pso("mg_compact_kv_layer");
+        p_compact_taps_  = make_pso("mg_compact_taps");
         p_swiglu_        = make_pso("mg_swiglu_f16");
         p_lm_m1_         = make_pso("mg_lm_head_m1_q8");
         p_lm_sm_         = make_pso("mg_lm_head_smallm_q8");
@@ -994,7 +1411,7 @@ public:
         if (!p_embed_q8_ || !p_rmsnorm_ || !p_post_res_next_ || !p_qgemv_q8_ ||
             !p_qgemm_q8_8_ || !p_qgemm_q8_16_ ||
             !p_qgemm_q8_64_ || !p_qgemm_q4_16_ || !p_bf16_gemm_ ||
-            !p_qk_rope_ || !p_gqa_gated_ || !p_gqa_prefill_amx_ || !p_gqa_skv1_ || !p_gqa_skv1_gqa_ || !p_gqa_skv2_ ||
+            !p_qk_rope_ || !p_qk_rope_tree_ || !p_gqa_gated_ || !p_gqa_gated_tree_ || !p_gqa_prefill_amx_ || !p_gqa_skv1_ || !p_gqa_skv1_tree_ || !p_gqa_skv1_gqa_ || !p_gqa_skv2_ || !p_compact_kv_ || !p_compact_taps_ ||
             !p_swiglu_ || !p_lm_m1_ || !p_lm_sm_ || !p_argmax_ || !p_topk1_ || !p_topk2_ ||
             !p_df_tap_ || !p_df_conv_prep_ || !p_df_conv_fin_ || !p_df_qk_rope_ || !p_df_attn_) {
             return false;
@@ -1177,6 +1594,7 @@ public:
             [cb waitUntilCompleted];
         }
         checkpoints_.push_back(std::move(cp));
+        save_checkpoint_to_disk(tok_data, len);
     }
 
     void restore_checkpoint(const PrefixCheckpoint& cp) {
@@ -1209,7 +1627,9 @@ public:
     EngineInfo info() const override {
         EngineInfo ei;
         ei.arch = ModelArch::MuseGlimmer;
-        ei.spec_mode = has_dflash_ ? ("dflash2-b" + std::to_string(df_block_)) : "none";
+        ei.spec_mode = has_dflash_
+            ? (std::string(use_tree_ ? "dflash2-tree-b" : "dflash2-b") + std::to_string(df_block_))
+            : "none";
         ei.num_layers = w_.cfg.num_hidden_layers;
         ei.hidden_size = w_.cfg.hidden_size;
         ei.num_experts = 0;
@@ -1317,7 +1737,20 @@ public:
             start_pos = (uint32_t)best_len;
             pr.cached_tokens = (int)best_len;
         } else {
-            reset();
+            bool disk_hit = false;
+            if (!prefix_cache_dir_.empty() && !checkpoint_hints.empty()) {
+                std::vector<int> desc_hints = checkpoint_hints;
+                std::sort(desc_hints.begin(), desc_hints.end(), std::greater<int>());
+                for (int h : desc_hints) {
+                    if (h >= 128 && h < (int)total && try_load_checkpoint_from_disk(tokens, (size_t)h)) {
+                        start_pos = (uint32_t)h;
+                        pr.cached_tokens = h;
+                        disk_hit = true;
+                        break;
+                    }
+                }
+            }
+            if (!disk_hit) reset();
         }
         pr.computed_tokens = (int)(total - start_pos);
 
@@ -1516,20 +1949,29 @@ public:
         bool probing_after_bypass = false;
         int bypass_burst_len = 64;
 
-        while (st.generated_tokens < max_new_tokens && (int)seq_pos_ + (int)B + 1 < max_ctx_) {
-            select_df_path(anchor, sampling, rng, draft_toks, cand_ids, q_probs);
+        uint32_t tree_toks[16], tree_depths[16], tree_masks[16], acc_nodes[16];
+        int tree_parents[16];
+        float tree_edge_q[16];
 
-            // Prepare B tokens for parallel target verification: [anchor, draft_0 .. draft_{B-2}]
+        while (st.generated_tokens < max_new_tokens && (int)seq_pos_ + (int)B + 1 < max_ctx_) {
             uint32_t* tp = (uint32_t*)[buf_toks_ contents];
-            tp[0] = (uint32_t)anchor;
-            for (uint32_t j = 0; j < n_pred; ++j) tp[1 + j] = (uint32_t)draft_toks[j];
+            if (use_tree_) {
+                build_df_tree(anchor, sampling, tree_toks, tree_depths, tree_parents, tree_masks, tree_edge_q);
+                for (uint32_t j = 0; j < B; ++j) tp[j] = tree_toks[j];
+            } else {
+                select_df_path(anchor, sampling, rng, draft_toks, cand_ids, q_probs);
+                tp[0] = (uint32_t)anchor;
+                for (uint32_t j = 0; j < n_pred; ++j) tp[1 + j] = (uint32_t)draft_toks[j];
+            }
 
             uint32_t pos0 = seq_pos_;
             double tv0 = now_ms();
             @autoreleasepool {
                 id<MTLCommandBuffer> cb = [queue_ commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-                encode_target_layers(enc, B, pos0, /*capture_taps=*/true);
+                encode_target_layers(enc, B, pos0, /*capture_taps=*/true, 0u,
+                                     use_tree_ ? tree_depths : nullptr,
+                                     use_tree_ ? tree_masks : nullptr);
                 encode_lm_head(enc, buf_xn_h_, 0, B, /*save_logits=*/!greedy);
                 [enc endEncoding];
                 [cb commit];
@@ -1539,17 +1981,91 @@ public:
             st.spec_rounds++;
             st.spec_drafted += (int)n_pred;
 
-            // Verify draft tokens against target outputs
-            uint32_t n_accept = 1u; // anchor is always accepted; target slot j predicts token after slot j
+            // Verify draft tokens (Tree or Chain) against target outputs
+            uint32_t n_accept = 1u;
+            acc_nodes[0] = 0u;
             int32_t emitted[16];
             uint32_t n_emit = 0u;
 
-            if (greedy) {
+            if (use_tree_) {
+                if (greedy) {
+                    const uint32_t* out_toks = (const uint32_t*)[buf_out_tok_ contents];
+                    int u = 0;
+                    while (n_emit < B) {
+                        int32_t target_tok = (int32_t)out_toks[u];
+                        emitted[n_emit++] = target_tok;
+                        int matched = -1;
+                        for (uint32_t c = 1u; c < B; ++c) {
+                            if (tree_parents[c] == u && (int32_t)tree_toks[c] == target_tok) {
+                                matched = (int)c;
+                                break;
+                            }
+                        }
+                        if (matched >= 0) {
+                            acc_nodes[n_accept++] = (uint32_t)matched;
+                            u = matched;
+                        } else {
+                            break;
+                        }
+                    }
+                } else {
+                    const float* all_lg = (const float*)[buf_logits_ contents];
+                    const int V = w_.cfg.vocab_size;
+                    const float inv_t = 1.0f / std::max(sampling.temperature, 1e-5f);
+                    std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+                    float* sbuf = softmax_scratch_.data();
+                    int u = 0;
+                    while (n_emit < B) {
+                        const float* lg = all_lg + (size_t)u * V;
+                        // Check if node u has any children in the tree
+                        bool has_child = false;
+                        for (uint32_t c = 1u; c < B; ++c) {
+                            if (tree_parents[c] == u) { has_child = true; break; }
+                        }
+                        if (!has_child) {
+                            emitted[n_emit++] = sample_from_logits(lg, V, sampling, rng);
+                            break;
+                        }
+                        float mx = -1e30f;
+                        vDSP_maxv(lg, 1, &mx, (vDSP_Length)V);
+                        float neg_mx = -mx;
+                        vDSP_vsadd(lg, 1, &neg_mx, sbuf, 1, (vDSP_Length)V);
+                        vDSP_vsmul(sbuf, 1, &inv_t, sbuf, 1, (vDSP_Length)V);
+                        int vn = V;
+                        vvexpf(sbuf, sbuf, &vn);
+                        float z = 0.0f;
+                        vDSP_sve(sbuf, 1, &z, (vDSP_Length)V);
+                        float inv_z = 1.0f / std::max(z, 1e-12f);
+
+                        int matched = -1;
+                        for (uint32_t c = 1u; c < B; ++c) {
+                            if (tree_parents[c] != u) continue;
+                            int32_t dtok = (int32_t)tree_toks[c];
+                            float p_d = sbuf[dtok] * inv_z;
+                            float q_d = std::max(tree_edge_q[c], 1e-9f);
+                            if (u01(rng) <= std::min(1.0f, p_d / q_d)) {
+                                matched = (int)c;
+                                break;
+                            }
+                            sbuf[dtok] = std::max(0.0f, sbuf[dtok] - q_d * z);
+                        }
+                        if (matched >= 0) {
+                            emitted[n_emit++] = (int32_t)tree_toks[matched];
+                            acc_nodes[n_accept++] = (uint32_t)matched;
+                            u = matched;
+                        } else {
+                            emitted[n_emit++] = sample_from_logits(lg, V, sampling, rng);
+                            break;
+                        }
+                    }
+                }
+            } else if (greedy) {
                 const uint32_t* out_toks = (const uint32_t*)[buf_out_tok_ contents];
                 for (uint32_t j = 0; j < n_pred; ++j) {
                     int32_t target_tok = (int32_t)out_toks[j];
                     emitted[n_emit++] = target_tok;
                     if (target_tok == draft_toks[j]) {
+                        acc_nodes[n_accept] = n_accept;
                         n_accept++;
                     } else {
                         break;
@@ -1584,6 +2100,7 @@ public:
                     }
                     if (u01(rng) <= std::min(1.0f, p_d / q_d)) {
                         emitted[n_emit++] = dtok;
+                        acc_nodes[n_accept] = n_accept;
                         n_accept++;
                     } else {
                         emitted[n_emit++] = sample_from_logits(lg, V, sampling, rng);
@@ -1610,7 +2127,7 @@ public:
             if (stop_now) break;
 
             // Adaptive DFlash 2 bypass: if sampled acceptance falls below M=1 break-even (~2.2),
-            // commit current taps and run fast raw M=1 bursts with exponential probe backoff (64->128->256)!
+            // compact accepted tree slots, commit taps, and run fast raw M=1 bursts (64->128->256)!
             bool enter_bypass = false;
             if (!greedy) {
                 if (probing_after_bypass) {
@@ -1634,11 +2151,11 @@ public:
             }
 
             if (enter_bypass) {
-                // Commit the accepted taps from this verify round first so df_ring stays continuous
                 double td0 = now_ms();
                 @autoreleasepool {
                     id<MTLCommandBuffer> cb = [queue_ commandBuffer];
                     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                    if (use_tree_) encode_compact_tree(enc, pos0, n_accept, acc_nodes);
                     encode_df_commit_taps(enc, n_accept, pos0);
                     [enc endEncoding];
                     [cb commit];
@@ -1650,11 +2167,12 @@ public:
                 continue;
             }
 
-            // Single CommandBuffer: commit n_accept target taps to DFlash 2 ring AND draft next block!
+            // Single CommandBuffer: compact accepted tree slots (if non-contiguous), commit taps, AND draft next block!
             double td0 = now_ms();
             @autoreleasepool {
                 id<MTLCommandBuffer> cb = [queue_ commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                if (use_tree_) encode_compact_tree(enc, pos0, n_accept, acc_nodes);
                 encode_df_commit_taps(enc, n_accept, pos0);
                 encode_df_draft(enc, anchor, seq_pos_);
                 [enc endEncoding];

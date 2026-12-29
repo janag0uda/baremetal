@@ -96,6 +96,8 @@ struct LoadOptions {
     bool disable_engram = false; // Flash-Next Engram table toggle
     int prefill_bound_ms = 2000; // Bounded prefill command buffer guard (0 = unbounded)
     double keep_alive_sec = 120.0; // MTLResidencySet keep-alive timeout (0 = disabled)
+    bool use_dflash_tree = false;  // Muse-Glimmer 8-node Best-First DFlash 2 Tree Verification (--tree)
+    std::string prefix_cache_dir;  // Optional on-disk persistent KV/prefix cache directory
 };
 
 struct EngineInfo {

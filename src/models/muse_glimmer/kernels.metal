@@ -1577,6 +1577,327 @@ kernel void mg_gqa_prefill_amx(
 }
 
 // ----------------------------------------------------------------------------
+// 7d. DFlash 2 Speculative Tree Kernels (M <= 16 nodes, zero extra GEMM cost!)
+//     - mg_qk_norm_rope_store_tree: RoPE at pos0 + tree_depths[m], stores KV at slot pos0 + m
+//     - mg_gqa_attn_gated_tree: prefix [k_start..pos0) + masked tree nodes [pos0..pos0+M-1]
+//     - mg_gqa_splitkv_stage1_tree: Split-KV long-context version with tree ancestor mask
+//     - mg_compact_kv_layer / mg_compact_taps: compact accepted tree branch to contiguous slots
+// ----------------------------------------------------------------------------
+kernel void mg_qk_norm_rope_store_tree(
+    device const float* q_raw       [[buffer(0)]],
+    device const float* k_raw       [[buffer(1)]],
+    device const float* v_raw       [[buffer(2)]],
+    device float*       q_out       [[buffer(3)]],
+    device half*        kv_k        [[buffer(4)]],
+    device half*        kv_v        [[buffer(5)]],
+    constant uint&      pos0        [[buffer(6)]],
+    constant uint&      cap         [[buffer(7)]],
+    constant uint&      use_ring    [[buffer(8)]],
+    constant float&     theta       [[buffer(9)]],
+    constant float&     eps         [[buffer(10)]],
+    constant float&     qk_scale    [[buffer(11)]],
+    constant uint&      n_kv        [[buffer(12)]],
+    constant uint&      n_q         [[buffer(13)]],
+    constant uint*      tree_depths [[buffer(14)]], // [M] depth offsets (0..M-1)
+    uint2 tg_id                     [[threadgroup_position_in_grid]],
+    uint tid                        [[thread_index_in_threadgroup]],
+    uint sg_id                      [[simdgroup_index_in_threadgroup]],
+    uint lid                        [[thread_index_in_simdgroup]])
+{
+    uint m = tg_id.y;
+    uint rope_pos = pos0 + tree_depths[m];
+    uint store_pos = pos0 + m;
+    threadgroup float sg_buf[4];
+    threadgroup float s_buf[128];
+
+    if (tg_id.x < n_kv) {
+        uint h = tg_id.x;
+        uint kv_dim = n_kv * 128u;
+        float kv = k_raw[uint64_t(m) * kv_dim + h * 128u + tid];
+        float ss = simd_sum(kv * kv);
+        if (lid == 0) sg_buf[sg_id] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_id == 0) {
+            float tot = simd_sum((lid < 4) ? sg_buf[lid] : 0.0f);
+            if (lid == 0) sg_buf[0] = rsqrt(tot / 128.0f + eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float normed = kv * sg_buf[0];
+
+        float ov = normed;
+        if (theta > 0.0f) {
+            s_buf[tid] = normed;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid < 64u) {
+                float ang = float(rope_pos) / pow(theta, float(2u * tid) / 128.0f);
+                ov = s_buf[tid] * cos(ang) - s_buf[tid + 64u] * sin(ang);
+            } else {
+                uint i = tid - 64u;
+                float ang = float(rope_pos) / pow(theta, float(2u * i) / 128.0f);
+                ov = s_buf[tid] * cos(ang) + s_buf[i] * sin(ang);
+            }
+        }
+        uint slot = use_ring ? (store_pos % cap) : store_pos;
+        uint64_t dst = (uint64_t(h) * cap + slot) * 128u + tid;
+        kv_k[dst] = half(ov);
+        kv_v[dst] = half(v_raw[uint64_t(m) * kv_dim + h * 128u + tid]);
+    } else {
+        uint h = tg_id.x - n_kv;
+        uint q_dim = n_q * 128u;
+        float qv = q_raw[uint64_t(m) * q_dim + h * 128u + tid];
+        float ss = simd_sum(qv * qv);
+        if (lid == 0) sg_buf[sg_id] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_id == 0) {
+            float tot = simd_sum((lid < 4) ? sg_buf[lid] : 0.0f);
+            if (lid == 0) sg_buf[0] = rsqrt(tot / 128.0f + eps) * qk_scale;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float normed = qv * sg_buf[0];
+
+        float ov = normed;
+        if (theta > 0.0f) {
+            s_buf[tid] = normed;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid < 64u) {
+                float ang = float(rope_pos) / pow(theta, float(2u * tid) / 128.0f);
+                ov = s_buf[tid] * cos(ang) - s_buf[tid + 64u] * sin(ang);
+            } else {
+                uint i = tid - 64u;
+                float ang = float(rope_pos) / pow(theta, float(2u * i) / 128.0f);
+                ov = s_buf[tid] * cos(ang) + s_buf[i] * sin(ang);
+            }
+        }
+        q_out[uint64_t(m) * q_dim + h * 128u + tid] = ov;
+    }
+}
+
+kernel void mg_gqa_attn_gated_tree(
+    device const float* q_in        [[buffer(0)]],
+    device const float* gate_in     [[buffer(1)]],
+    device const half*  kv_k        [[buffer(2)]],
+    device const half*  kv_v        [[buffer(3)]],
+    device half*        out_h       [[buffer(4)]],
+    constant uint&      pos0        [[buffer(5)]],
+    constant uint&      window      [[buffer(6)]],
+    constant uint&      cap         [[buffer(7)]],
+    constant uint&      use_ring    [[buffer(8)]],
+    constant uint&      n_q         [[buffer(9)]],
+    constant uint&      n_kv        [[buffer(10)]],
+    constant uint&      M           [[buffer(11)]],
+    constant uint*      tree_masks  [[buffer(12)]], // [M] ancestor bitmask over 0..M-1
+    constant uint*      tree_depths [[buffer(13)]], // [M] depth offsets
+    uint2 tg_id                     [[threadgroup_position_in_grid]],
+    uint tid                        [[thread_index_in_threadgroup]],
+    uint sg_id                      [[simdgroup_index_in_threadgroup]],
+    uint lid                        [[thread_index_in_simdgroup]])
+{
+    uint qh = tg_id.x, m = tg_id.y;
+    uint gqa_ratio = n_q / n_kv;
+    uint kvh = qh / gqa_ratio;
+    uint q_dim = n_q * 128u;
+    uint q_pos = pos0 + tree_depths[m];
+    uint k_start = (window > 0u && q_pos + 1u > window) ? (q_pos + 1u - window) : 0u;
+    uint mask = tree_masks[m];
+
+    constexpr float scale = 0.08838834764831845f;
+    float4 q4 = (*(device const float4*)(q_in + uint64_t(m) * q_dim + qh * 128u + lid * 4u)) * scale;
+
+    float4 o4 = float4(0.0f);
+    float m_score = -3.4e38f;
+    float l_sum = 0.0f;
+    uint64_t kv_base = uint64_t(kvh) * cap * 128u;
+
+    // 1. Prefix tokens [k_start .. pos0)
+    for (uint kp = k_start + sg_id; kp < pos0; kp += 4u) {
+        uint slot = use_ring ? (kp % cap) : kp;
+        uint64_t off = kv_base + uint64_t(slot) * 128u + lid * 4u;
+        float4 k4 = float4(*(device const half4*)(kv_k + off));
+        float score = simd_sum(dot(q4, k4));
+        float new_m = max(m_score, score);
+        float f = exp(m_score - new_m);
+        float p = exp(score - new_m);
+        m_score = new_m;
+        l_sum = l_sum * f + p;
+        float4 v4 = float4(*(device const half4*)(kv_v + off));
+        o4 = o4 * f + p * v4;
+    }
+
+    // 2. Active tree ancestors in [0 .. M-1]
+    for (uint j = sg_id; j < M; j += 4u) {
+        if (((mask >> j) & 1u) == 0u) continue;
+        uint kp = pos0 + j;
+        uint slot = use_ring ? (kp % cap) : kp;
+        uint64_t off = kv_base + uint64_t(slot) * 128u + lid * 4u;
+        float4 k4 = float4(*(device const half4*)(kv_k + off));
+        float score = simd_sum(dot(q4, k4));
+        float new_m = max(m_score, score);
+        float f = exp(m_score - new_m);
+        float p = exp(score - new_m);
+        m_score = new_m;
+        l_sum = l_sum * f + p;
+        float4 v4 = float4(*(device const half4*)(kv_v + off));
+        o4 = o4 * f + p * v4;
+    }
+
+    threadgroup float s_m[4], s_l[4], s_o[4][128];
+    if (lid == 0) { s_m[sg_id] = m_score; s_l[sg_id] = l_sum; }
+    *(threadgroup float4*)(&s_o[sg_id][lid * 4u]) = o4;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float gm = max(max(s_m[0], s_m[1]), max(s_m[2], s_m[3]));
+    float gl = 0.0f, go = 0.0f;
+    if (gm > -1e30f) {
+        for (uint s = 0; s < 4u; ++s) {
+            if (s_m[s] > -1e30f) {
+                float w = exp(s_m[s] - gm);
+                gl += s_l[s] * w;
+                go += s_o[s][tid] * w;
+            }
+        }
+    }
+    uint64_t out_idx = uint64_t(m) * q_dim + qh * 128u + tid;
+    float val = (gl > 0.0f) ? (go / gl) : 0.0f;
+    out_h[out_idx] = half(val * fast_sigmoid(gate_in[out_idx]));
+}
+
+kernel void mg_gqa_splitkv_stage1_tree(
+    device const float* q_in        [[buffer(0)]],
+    device const half*  kv_k        [[buffer(1)]],
+    device const half*  kv_v        [[buffer(2)]],
+    device float*       part_o      [[buffer(3)]],
+    device float*       part_ml     [[buffer(4)]],
+    constant uint&      pos0        [[buffer(5)]],
+    constant uint&      window      [[buffer(6)]],
+    constant uint&      cap         [[buffer(7)]],
+    constant uint&      use_ring    [[buffer(8)]],
+    constant uint&      n_q         [[buffer(9)]],
+    constant uint&      n_kv        [[buffer(10)]],
+    constant uint&      n_splits    [[buffer(11)]],
+    constant uint&      M           [[buffer(12)]],
+    constant uint*      tree_masks  [[buffer(13)]],
+    constant uint*      tree_depths [[buffer(14)]],
+    uint3 tg_id                     [[threadgroup_position_in_grid]],
+    uint tid                        [[thread_index_in_threadgroup]],
+    uint sg_id                      [[simdgroup_index_in_threadgroup]],
+    uint lid                        [[thread_index_in_simdgroup]])
+{
+    uint qh = tg_id.x, sp = tg_id.y, m = tg_id.z;
+    uint gqa_ratio = n_q / n_kv;
+    uint kvh = qh / gqa_ratio;
+    uint q_dim = n_q * 128u;
+    uint q_pos = pos0 + tree_depths[m];
+    uint k_start_all = (window > 0u && q_pos + 1u > window) ? (q_pos + 1u - window) : 0u;
+    uint total_k = (pos0 > k_start_all) ? (pos0 - k_start_all) : 0u;
+    uint chunk = (total_k + n_splits - 1u) / n_splits;
+    uint ks = k_start_all + sp * chunk;
+    uint ke = min(ks + chunk, pos0);
+
+    constexpr float scale = 0.08838834764831845f;
+    float4 q4 = (*(device const float4*)(q_in + uint64_t(m) * q_dim + qh * 128u + lid * 4u)) * scale;
+
+    float4 o4 = float4(0.0f);
+    float m_score = -3.4e38f;
+    float l_sum = 0.0f;
+    uint64_t kv_base = uint64_t(kvh) * cap * 128u;
+
+    for (uint kp = ks + sg_id; kp < ke; kp += 4u) {
+        uint slot = use_ring ? (kp % cap) : kp;
+        uint64_t off = kv_base + uint64_t(slot) * 128u + lid * 4u;
+        float4 k4 = float4(*(device const half4*)(kv_k + off));
+        float score = simd_sum(dot(q4, k4));
+        float new_m = max(m_score, score);
+        float f = exp(m_score - new_m);
+        float p = exp(score - new_m);
+        m_score = new_m;
+        l_sum = l_sum * f + p;
+        float4 v4 = float4(*(device const half4*)(kv_v + off));
+        o4 = o4 * f + p * v4;
+    }
+
+    if (sp + 1u == n_splits) {
+        uint mask = tree_masks[m];
+        for (uint j = sg_id; j < M; j += 4u) {
+            if (((mask >> j) & 1u) == 0u) continue;
+            uint kp = pos0 + j;
+            uint slot = use_ring ? (kp % cap) : kp;
+            uint64_t off = kv_base + uint64_t(slot) * 128u + lid * 4u;
+            float4 k4 = float4(*(device const half4*)(kv_k + off));
+            float score = simd_sum(dot(q4, k4));
+            float new_m = max(m_score, score);
+            float f = exp(m_score - new_m);
+            float p = exp(score - new_m);
+            m_score = new_m;
+            l_sum = l_sum * f + p;
+            float4 v4 = float4(*(device const half4*)(kv_v + off));
+            o4 = o4 * f + p * v4;
+        }
+    }
+
+    threadgroup float s_m[4], s_l[4], s_o[4][128];
+    if (lid == 0) { s_m[sg_id] = m_score; s_l[sg_id] = l_sum; }
+    *(threadgroup float4*)(&s_o[sg_id][lid * 4u]) = o4;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float gm = max(max(s_m[0], s_m[1]), max(s_m[2], s_m[3]));
+    float gl = 0.0f, go = 0.0f;
+    if (gm > -1e30f) {
+        for (uint s = 0; s < 4u; ++s) {
+            if (s_m[s] > -1e30f) {
+                float w = exp(s_m[s] - gm);
+                gl += s_l[s] * w;
+                go += s_o[s][tid] * w;
+            }
+        }
+    }
+    uint64_t p_idx = (uint64_t(m) * n_q + qh) * n_splits + sp;
+    part_o[p_idx * 128u + tid] = go;
+    if (tid == 0) {
+        part_ml[p_idx * 2u + 0u] = gm;
+        part_ml[p_idx * 2u + 1u] = gl;
+    }
+}
+
+// Compact accepted non-contiguous tree KV slots (src_idx[k] >= k, ascending) into contiguous pos0 + k
+kernel void mg_compact_kv_layer(
+    device half*    kv_k     [[buffer(0)]],
+    device half*    kv_v     [[buffer(1)]],
+    constant uint&  pos0     [[buffer(2)]],
+    constant uint&  cap      [[buffer(3)]],
+    constant uint&  use_ring [[buffer(4)]],
+    constant uint&  n_acc    [[buffer(5)]],
+    constant uint*  src_idx  [[buffer(6)]], // [n_acc], strictly increasing, src_idx[k] >= k
+    uint tg_id               [[threadgroup_position_in_grid]], // 0..n_kv-1
+    uint tid                 [[thread_index_in_threadgroup]])  // 0..127
+{
+    uint64_t kv_base = uint64_t(tg_id) * cap * 128u;
+    for (uint k = 1u; k < n_acc; ++k) {
+        uint s = src_idx[k];
+        if (s == k) continue;
+        uint src_slot = use_ring ? ((pos0 + s) % cap) : (pos0 + s);
+        uint dst_slot = use_ring ? ((pos0 + k) % cap) : (pos0 + k);
+        kv_k[kv_base + uint64_t(dst_slot) * 128u + tid] = kv_k[kv_base + uint64_t(src_slot) * 128u + tid];
+        kv_v[kv_base + uint64_t(dst_slot) * 128u + tid] = kv_v[kv_base + uint64_t(src_slot) * 128u + tid];
+    }
+}
+
+// Compact accepted non-contiguous DFlash2 tap rows [M, 5*H] half in-place (src_idx[k] >= k)
+kernel void mg_compact_taps(
+    device half*    taps    [[buffer(0)]],
+    constant uint&  stride  [[buffer(1)]], // 5 * H
+    constant uint&  n_acc   [[buffer(2)]],
+    constant uint*  src_idx [[buffer(3)]],
+    uint tid                [[thread_position_in_grid]])
+{
+    if (tid >= stride) return;
+    for (uint k = 1u; k < n_acc; ++k) {
+        uint s = src_idx[k];
+        if (s == k) continue;
+        taps[uint64_t(k) * stride + tid] = taps[uint64_t(s) * stride + tid];
+    }
+}
+
+// ----------------------------------------------------------------------------
 // 8. SwiGLU -> FP16
 // ----------------------------------------------------------------------------
 kernel void mg_swiglu_f16(
