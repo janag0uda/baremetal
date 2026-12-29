@@ -44,6 +44,80 @@ std::string load_text_file(const std::string& path) {
     return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
 }
 
+struct FilteredDist {
+    std::vector<std::pair<float, int32_t>> cand; // (logit, token_id) sorted descending
+    std::vector<float> probs;                    // normalized probabilities summing to 1.0
+};
+
+void build_filtered_dist(const float* logits, int V, const SamplingParams& sp, FilteredDist& out) {
+    out.cand.clear();
+    out.probs.clear();
+    float max_l = -1e30f;
+    vDSP_maxv(logits, 1, &max_l, (vDSP_Length)V);
+
+    float inv_t = 1.0f / std::max(sp.temperature, 1e-5f);
+    float cutoff = max_l - 15.0f * sp.temperature;
+    for (int i = 0; i < V; ++i) {
+        if (logits[i] >= cutoff) out.cand.push_back({logits[i], i});
+    }
+    if (out.cand.empty()) {
+        out.cand.push_back({max_l, 0});
+        out.probs.push_back(1.0f);
+        return;
+    }
+
+    std::sort(out.cand.begin(), out.cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    if (sp.top_k > 0 && (int)out.cand.size() > sp.top_k) out.cand.resize((size_t)sp.top_k);
+
+    double sum = 0.0;
+    out.probs.resize(out.cand.size());
+    for (size_t i = 0; i < out.cand.size(); ++i) {
+        double p = std::exp((double)(out.cand[i].first - max_l) * (double)inv_t);
+        out.probs[i] = (float)p;
+        sum += p;
+    }
+    if (sum <= 0.0) {
+        out.cand.resize(1);
+        out.probs.assign(1, 1.0f);
+        return;
+    }
+    float inv_sum = (float)(1.0 / sum);
+    for (float& p : out.probs) p *= inv_sum;
+
+    if (sp.min_p > 0.0f && !out.probs.empty()) {
+        float thresh = out.probs[0] * sp.min_p;
+        size_t keep = 1;
+        while (keep < out.probs.size() && out.probs[keep] >= thresh) ++keep;
+        out.probs.resize(keep);
+        out.cand.resize(keep);
+    }
+    if (sp.top_p < 1.0f && out.probs.size() > 1) {
+        double acc = 0.0;
+        size_t keep = 0;
+        for (; keep < out.probs.size(); ++keep) {
+            acc += (double)out.probs[keep];
+            if (acc >= (double)sp.top_p) { ++keep; break; }
+        }
+        if (keep < 1) keep = 1;
+        if (keep < out.probs.size()) { out.probs.resize(keep); out.cand.resize(keep); }
+    }
+    double rsum = 0.0;
+    for (float p : out.probs) rsum += (double)p;
+    float inv_r = (float)(1.0 / std::max(rsum, 1e-12));
+    for (float& p : out.probs) p *= inv_r;
+}
+
+int32_t sample_from_filtered(const FilteredDist& fd, std::mt19937_64& rng) {
+    if (fd.cand.empty()) return 0;
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    double u = u01(rng), cdf = 0.0;
+    for (size_t i = 0; i < fd.probs.size(); ++i) {
+        cdf += (double)fd.probs[i];
+        if (u <= cdf) return fd.cand[i].second;
+    }
+    return fd.cand.back().second;
+}
+
 int32_t sample_from_logits(const float* logits, int V, const SamplingParams& sp, std::mt19937_64& rng) {
     if (sp.temperature <= 0.0f) {
         int32_t best = 0;
@@ -53,56 +127,10 @@ int32_t sample_from_logits(const float* logits, int V, const SamplingParams& sp,
         }
         return best;
     }
-    float max_l = -1e30f;
-    vDSP_maxv(logits, 1, &max_l, (vDSP_Length)V);
-
-    float inv_t = 1.0f / std::max(sp.temperature, 1e-5f);
-    std::vector<std::pair<float, int32_t>> cand;
-    cand.reserve(256);
-    float cutoff = max_l - 15.0f * sp.temperature;
-    for (int i = 0; i < V; ++i) {
-        if (logits[i] >= cutoff) cand.push_back({logits[i], i});
-    }
-    if (cand.empty()) return 0;
-
-    std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-    if (sp.top_k > 0 && (int)cand.size() > sp.top_k) cand.resize((size_t)sp.top_k);
-
-    double sum = 0.0;
-    std::vector<double> probs(cand.size());
-    for (size_t i = 0; i < cand.size(); ++i) {
-        probs[i] = std::exp((double)(cand[i].first - max_l) * (double)inv_t);
-        sum += probs[i];
-    }
-    if (sum <= 0.0) return cand[0].second;
-    for (double& p : probs) p /= sum;
-
-    if (sp.min_p > 0.0f && !probs.empty()) {
-        double thresh = probs[0] * (double)sp.min_p;
-        size_t keep = 1;
-        while (keep < probs.size() && probs[keep] >= thresh) ++keep;
-        probs.resize(keep);
-        cand.resize(keep);
-    }
-    if (sp.top_p < 1.0f && probs.size() > 1) {
-        double acc = 0.0;
-        size_t keep = 0;
-        for (; keep < probs.size(); ++keep) {
-            acc += probs[keep];
-            if (acc >= (double)sp.top_p) { ++keep; break; }
-        }
-        if (keep < 1) keep = 1;
-        if (keep < probs.size()) { probs.resize(keep); cand.resize(keep); }
-    }
-    double rsum = 0.0;
-    for (double p : probs) rsum += p;
-    std::uniform_real_distribution<double> u01(0.0, rsum);
-    double u = u01(rng), cdf = 0.0;
-    for (size_t i = 0; i < probs.size(); ++i) {
-        cdf += probs[i];
-        if (u <= cdf) return cand[i].second;
-    }
-    return cand.back().second;
+    FilteredDist fd;
+    fd.cand.reserve(256);
+    build_filtered_dist(logits, V, sp, fd);
+    return sample_from_filtered(fd, rng);
 }
 
 } // namespace
@@ -135,7 +163,10 @@ class MuseGlimmerEngine final : public ModelEngine {
     id<MTLComputePipelineState> p_rmsnorm_ = nil;
     id<MTLComputePipelineState> p_post_res_next_ = nil;
     id<MTLComputePipelineState> p_qgemv_q8_ = nil;
+    id<MTLComputePipelineState> p_qgemv_q8_gu_ = nil;
     id<MTLComputePipelineState> p_qgemm_q8_8_ = nil;
+    id<MTLComputePipelineState> p_qgemm_q8_16n_ = nil;
+    id<MTLComputePipelineState> p_qgemm_q8_gu8_ = nil;
     id<MTLComputePipelineState> p_qgemm_q8_16_ = nil;
     id<MTLComputePipelineState> p_qgemm_q8_64_ = nil;
     id<MTLComputePipelineState> p_qgemm_q4_16_ = nil;
@@ -552,19 +583,52 @@ class MuseGlimmerEngine final : public ModelEngine {
             [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             mem_barrier(enc);
 
-            // MLP gate + up run CONCURRENTLY -> SwiGLU -> down
-            enc_qlinear(enc, buf_xn_h_, 0, L.mlp_gate_proj, buf_mlp_g_, 0, M);
-            enc_qlinear(enc, buf_xn_h_, 0, L.mlp_up_proj,   buf_mlp_u_, 0, M);
-            mem_barrier(enc);
+            // Fused MLP gate + up + SwiGLU for M=1..8 (single pass, zero intermediate DRAM!)
+            if (M == 1u && L.mlp_gate_proj.bits == 8u && L.mlp_up_proj.bits == 8u) {
+                [enc setComputePipelineState:p_qgemv_q8_gu_];
+                [enc setBuffer:buf_xn_h_ offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)L.mlp_gate_proj.w_buf offset:L.mlp_gate_proj.w_off atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)L.mlp_gate_proj.s_buf offset:L.mlp_gate_proj.s_off atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)L.mlp_gate_proj.b_buf offset:L.mlp_gate_proj.b_off atIndex:3];
+                [enc setBuffer:(id<MTLBuffer>)L.mlp_up_proj.w_buf offset:L.mlp_up_proj.w_off atIndex:4];
+                [enc setBuffer:(id<MTLBuffer>)L.mlp_up_proj.s_buf offset:L.mlp_up_proj.s_off atIndex:5];
+                [enc setBuffer:(id<MTLBuffer>)L.mlp_up_proj.b_buf offset:L.mlp_up_proj.b_off atIndex:6];
+                [enc setBuffer:buf_mlp_h_ offset:0 atIndex:7];
+                [enc setBytes:&FF length:4 atIndex:8];
+                [enc setBytes:&H length:4 atIndex:9];
+                [enc dispatchThreadgroups:MTLSizeMake((FF + 3u) >> 2, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                mem_barrier(enc);
+            } else if (M <= 8u && L.mlp_gate_proj.bits == 8u && L.mlp_up_proj.bits == 8u && (H & 255u) == 0u) {
+                [enc setComputePipelineState:p_qgemm_q8_gu8_];
+                [enc setBuffer:buf_xn_h_ offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)L.mlp_gate_proj.w_buf offset:L.mlp_gate_proj.w_off atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)L.mlp_gate_proj.s_buf offset:L.mlp_gate_proj.s_off atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)L.mlp_gate_proj.b_buf offset:L.mlp_gate_proj.b_off atIndex:3];
+                [enc setBuffer:(id<MTLBuffer>)L.mlp_up_proj.w_buf offset:L.mlp_up_proj.w_off atIndex:4];
+                [enc setBuffer:(id<MTLBuffer>)L.mlp_up_proj.s_buf offset:L.mlp_up_proj.s_off atIndex:5];
+                [enc setBuffer:(id<MTLBuffer>)L.mlp_up_proj.b_buf offset:L.mlp_up_proj.b_off atIndex:6];
+                [enc setBuffer:buf_mlp_h_ offset:0 atIndex:7];
+                [enc setBytes:&FF length:4 atIndex:8];
+                [enc setBytes:&H length:4 atIndex:9];
+                [enc setBytes:&M length:4 atIndex:10];
+                [enc dispatchThreadgroups:MTLSizeMake((FF + 7u) >> 3, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                mem_barrier(enc);
+            } else {
+                enc_qlinear(enc, buf_xn_h_, 0, L.mlp_gate_proj, buf_mlp_g_, 0, M);
+                enc_qlinear(enc, buf_xn_h_, 0, L.mlp_up_proj,   buf_mlp_u_, 0, M);
+                mem_barrier(enc);
 
-            uint32_t sw_tot = M * FF;
-            [enc setComputePipelineState:p_swiglu_];
-            [enc setBuffer:buf_mlp_g_ offset:0 atIndex:0];
-            [enc setBuffer:buf_mlp_u_ offset:0 atIndex:1];
-            [enc setBuffer:buf_mlp_h_ offset:0 atIndex:2];
-            [enc setBytes:&sw_tot length:4 atIndex:3];
-            [enc dispatchThreads:MTLSizeMake(sw_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            mem_barrier(enc);
+                uint32_t sw_tot = M * FF;
+                [enc setComputePipelineState:p_swiglu_];
+                [enc setBuffer:buf_mlp_g_ offset:0 atIndex:0];
+                [enc setBuffer:buf_mlp_u_ offset:0 atIndex:1];
+                [enc setBuffer:buf_mlp_h_ offset:0 atIndex:2];
+                [enc setBytes:&sw_tot length:4 atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(sw_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                mem_barrier(enc);
+            }
 
             enc_qlinear(enc, buf_mlp_h_, 0, L.mlp_down_proj, buf_sub_, 0, M);
             mem_barrier(enc);
@@ -871,10 +935,9 @@ class MuseGlimmerEngine final : public ModelEngine {
         [enc setBytes:&H length:4 atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake((sr + 3u) >> 2, n_pred, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        uint32_t n_blks = encode_lm_head_stage1(enc, buf_df_pred_h_, 0, n_pred, /*save_logits=*/true);
+        encode_lm_head_stage1(enc, buf_df_pred_h_, 0, n_pred, /*save_logits=*/true);
         mem_barrier(enc);
 
-        encode_argmax_reduce(enc, n_pred, n_blks);
         uint32_t V = (uint32_t)w_.cfg.vocab_size;
         [enc setComputePipelineState:p_topk1_];
         [enc setBuffer:buf_logits_ offset:0 atIndex:0];
@@ -949,8 +1012,32 @@ class MuseGlimmerEngine final : public ModelEngine {
                 }
                 float inv_sum = 1.0f / std::max(sum, 1e-12f);
                 for (uint32_t c = 0; c < topk; ++c) out_q_probs[e][c] *= inv_sum;
+
+                // Apply consistent nucleus (top_p / min_p) truncation to draft distribution Q
+                if (sampling.top_p < 1.0f || sampling.min_p > 0.0f) {
+                    uint32_t ord[16];
+                    for (uint32_t c = 0; c < topk; ++c) ord[c] = c;
+                    std::sort(ord, ord + topk, [&](uint32_t a, uint32_t b) { return out_q_probs[e][a] > out_q_probs[e][b]; });
+                    float max_q = out_q_probs[e][ord[0]];
+                    float acc = 0.0f, rsum = 0.0f;
+                    bool cut = false;
+                    for (uint32_t k = 0; k < topk; ++k) {
+                        uint32_t c = ord[k];
+                        if (cut || (k > 0 && sampling.min_p > 0.0f && out_q_probs[e][c] < max_q * sampling.min_p)) {
+                            out_q_probs[e][c] = 0.0f;
+                            cut = true;
+                        } else {
+                            acc += out_q_probs[e][c];
+                            rsum += out_q_probs[e][c];
+                            if (sampling.top_p < 1.0f && acc >= sampling.top_p) cut = true;
+                        }
+                    }
+                    float inv_r = 1.0f / std::max(rsum, 1e-12f);
+                    for (uint32_t c = 0; c < topk; ++c) out_q_probs[e][c] *= inv_r;
+                }
+
                 float u = u01(rng), cdf = 0.0f;
-                chosen_c = topk - 1u;
+                chosen_c = best_c;
                 for (uint32_t c = 0; c < topk; ++c) {
                     cdf += out_q_probs[e][c];
                     if (u < cdf) { chosen_c = c; break; }
@@ -1327,7 +1414,7 @@ public:
             if (df_.load(opts.dflash_dir, device_)) {
                 has_dflash_ = true;
                 df_block_ = (uint32_t)std::clamp(df_.cfg.block_size, 2, 16);
-                if (opts.mtp_k == 8 || opts.mtp_k == 16) df_block_ = (uint32_t)opts.mtp_k;
+                if (opts.mtp_k == 4 || opts.mtp_k == 8 || opts.mtp_k == 16) df_block_ = (uint32_t)opts.mtp_k;
                 tap_slot_for_layer_.assign((size_t)w_.cfg.num_hidden_layers, -1);
                 for (size_t s = 0; s < df_.cfg.target_layer_ids.size(); ++s) {
                     int li = df_.cfg.target_layer_ids[s];
@@ -1380,7 +1467,10 @@ public:
         p_rmsnorm_       = make_pso("mg_rmsnorm");
         p_post_res_next_ = make_pso("mg_post_norm_res_next_norm");
         p_qgemv_q8_      = make_pso("mg_qgemv_q8_g64");
+        p_qgemv_q8_gu_   = make_pso("mg_qgemv_q8_g64_gate_up_swiglu");
         p_qgemm_q8_8_    = make_pso("mg_qgemm_q8_amx8");
+        p_qgemm_q8_16n_  = make_pso("mg_qgemm_q8_amx16n_sk2");
+        p_qgemm_q8_gu8_  = make_pso("mg_qgemm_q8_amx8_gate_up_swiglu");
         p_qgemm_q8_16_   = make_pso("mg_qgemm_q8_amx16");
         p_qgemm_q8_64_   = make_pso("mg_qgemm_prefill_64x64_q8");
         p_qgemm_q4_16_   = make_pso("mg_qgemm_q4_amx16");
@@ -1408,8 +1498,8 @@ public:
         p_df_qk_rope_    = make_pso("mg_df_qk_norm_rope_store");
         p_df_attn_       = make_pso("mg_df_gqa_window_attn");
 
-        if (!p_embed_q8_ || !p_rmsnorm_ || !p_post_res_next_ || !p_qgemv_q8_ ||
-            !p_qgemm_q8_8_ || !p_qgemm_q8_16_ ||
+        if (!p_embed_q8_ || !p_rmsnorm_ || !p_post_res_next_ || !p_qgemv_q8_ || !p_qgemv_q8_gu_ ||
+            !p_qgemm_q8_8_ || !p_qgemm_q8_16n_ || !p_qgemm_q8_gu8_ || !p_qgemm_q8_16_ ||
             !p_qgemm_q8_64_ || !p_qgemm_q4_16_ || !p_bf16_gemm_ ||
             !p_qk_rope_ || !p_qk_rope_tree_ || !p_gqa_gated_ || !p_gqa_gated_tree_ || !p_gqa_prefill_amx_ || !p_gqa_skv1_ || !p_gqa_skv1_tree_ || !p_gqa_skv1_gqa_ || !p_gqa_skv2_ || !p_compact_kv_ || !p_compact_taps_ ||
             !p_swiglu_ || !p_lm_m1_ || !p_lm_sm_ || !p_argmax_ || !p_topk1_ || !p_topk2_ ||
@@ -1831,7 +1921,7 @@ public:
 
         bool use_df = has_dflash_ && (mtp_k_override != 0) && (max_new_tokens > 1);
         uint32_t saved_block = df_block_;
-        if (use_df && (mtp_k_override == 8 || mtp_k_override == 16)) {
+        if (use_df && (mtp_k_override == 4 || mtp_k_override == 8 || mtp_k_override == 16)) {
             df_block_ = (uint32_t)mtp_k_override;
         }
 
@@ -2011,13 +2101,12 @@ public:
                 } else {
                     const float* all_lg = (const float*)[buf_logits_ contents];
                     const int V = w_.cfg.vocab_size;
-                    const float inv_t = 1.0f / std::max(sampling.temperature, 1e-5f);
                     std::uniform_real_distribution<float> u01(0.0f, 1.0f);
-                    float* sbuf = softmax_scratch_.data();
+                    FilteredDist fd;
+                    fd.cand.reserve(256);
                     int u = 0;
                     while (n_emit < B) {
                         const float* lg = all_lg + (size_t)u * V;
-                        // Check if node u has any children in the tree
                         bool has_child = false;
                         for (uint32_t c = 1u; c < B; ++c) {
                             if (tree_parents[c] == u) { has_child = true; break; }
@@ -2026,35 +2115,40 @@ public:
                             emitted[n_emit++] = sample_from_logits(lg, V, sampling, rng);
                             break;
                         }
-                        float mx = -1e30f;
-                        vDSP_maxv(lg, 1, &mx, (vDSP_Length)V);
-                        float neg_mx = -mx;
-                        vDSP_vsadd(lg, 1, &neg_mx, sbuf, 1, (vDSP_Length)V);
-                        vDSP_vsmul(sbuf, 1, &inv_t, sbuf, 1, (vDSP_Length)V);
-                        int vn = V;
-                        vvexpf(sbuf, sbuf, &vn);
-                        float z = 0.0f;
-                        vDSP_sve(sbuf, 1, &z, (vDSP_Length)V);
-                        float inv_z = 1.0f / std::max(z, 1e-12f);
+                        build_filtered_dist(lg, V, sampling, fd);
 
                         int matched = -1;
                         for (uint32_t c = 1u; c < B; ++c) {
                             if (tree_parents[c] != u) continue;
                             int32_t dtok = (int32_t)tree_toks[c];
-                            float p_d = sbuf[dtok] * inv_z;
+                            float p_d = 0.0f;
+                            size_t match_idx = fd.cand.size();
+                            for (size_t idx = 0; idx < fd.cand.size(); ++idx) {
+                                if (fd.cand[idx].second == dtok) { p_d = fd.probs[idx]; match_idx = idx; break; }
+                            }
                             float q_d = std::max(tree_edge_q[c], 1e-9f);
                             if (u01(rng) <= std::min(1.0f, p_d / q_d)) {
                                 matched = (int)c;
                                 break;
                             }
-                            sbuf[dtok] = std::max(0.0f, sbuf[dtok] - q_d * z);
+                            if (match_idx < fd.cand.size()) {
+                                fd.probs[match_idx] = std::max(0.0f, fd.probs[match_idx] - q_d);
+                            }
                         }
                         if (matched >= 0) {
                             emitted[n_emit++] = (int32_t)tree_toks[matched];
                             acc_nodes[n_accept++] = (uint32_t)matched;
                             u = matched;
                         } else {
-                            emitted[n_emit++] = sample_from_logits(lg, V, sampling, rng);
+                            double rsum = 0.0;
+                            for (float p : fd.probs) rsum += (double)p;
+                            if (rsum > 1e-9) {
+                                float inv_r = (float)(1.0 / rsum);
+                                for (float& p : fd.probs) p *= inv_r;
+                                emitted[n_emit++] = sample_from_filtered(fd, rng);
+                            } else {
+                                emitted[n_emit++] = sample_from_logits(lg, V, sampling, rng);
+                            }
                             break;
                         }
                     }
@@ -2077,23 +2171,18 @@ public:
             } else {
                 const float* all_lg = (const float*)[buf_logits_ contents];
                 const int V = w_.cfg.vocab_size;
-                const float inv_t = 1.0f / std::max(sampling.temperature, 1e-5f);
                 std::uniform_real_distribution<float> u01(0.0f, 1.0f);
                 bool all_ok = true;
-                float* sbuf = softmax_scratch_.data();
+                FilteredDist fd;
+                fd.cand.reserve(256);
                 for (uint32_t j = 0; j < n_pred; ++j) {
                     const float* lg = all_lg + (size_t)j * V;
-                    float mx = -1e30f;
-                    vDSP_maxv(lg, 1, &mx, (vDSP_Length)V);
-                    float neg_mx = -mx;
-                    vDSP_vsadd(lg, 1, &neg_mx, sbuf, 1, (vDSP_Length)V);
-                    vDSP_vsmul(sbuf, 1, &inv_t, sbuf, 1, (vDSP_Length)V);
-                    int vn = V;
-                    vvexpf(sbuf, sbuf, &vn);
-                    float z = 0.0f;
-                    vDSP_sve(sbuf, 1, &z, (vDSP_Length)V);
+                    build_filtered_dist(lg, V, sampling, fd);
                     int32_t dtok = draft_toks[j];
-                    float p_d = sbuf[dtok] / std::max(z, 1e-12f);
+                    float p_d = 0.0f;
+                    for (size_t idx = 0; idx < fd.cand.size(); ++idx) {
+                        if (fd.cand[idx].second == dtok) { p_d = fd.probs[idx]; break; }
+                    }
                     float q_d = 1e-9f;
                     for (int c = 0; c < df_.cfg.selector_top_k; ++c) {
                         if ((int32_t)cand_ids[j][c] == dtok) { q_d = std::max(q_probs[j][c], 1e-9f); break; }
@@ -2103,7 +2192,25 @@ public:
                         acc_nodes[n_accept] = n_accept;
                         n_accept++;
                     } else {
-                        emitted[n_emit++] = sample_from_logits(lg, V, sampling, rng);
+                        // Exact residual sampling: max(0, P(x) - Q(x)) over filtered target support!
+                        double rsum = 0.0;
+                        for (size_t idx = 0; idx < fd.cand.size(); ++idx) {
+                            int32_t tid_c = fd.cand[idx].second;
+                            float qc = 0.0f;
+                            for (int c = 0; c < df_.cfg.selector_top_k; ++c) {
+                                if ((int32_t)cand_ids[j][c] == tid_c) { qc = q_probs[j][c]; break; }
+                            }
+                            float res = std::max(0.0f, fd.probs[idx] - qc);
+                            fd.probs[idx] = res;
+                            rsum += (double)res;
+                        }
+                        if (rsum > 1e-9) {
+                            float inv_r = (float)(1.0 / rsum);
+                            for (float& p : fd.probs) p *= inv_r;
+                            emitted[n_emit++] = sample_from_filtered(fd, rng);
+                        } else {
+                            emitted[n_emit++] = sample_from_logits(lg, V, sampling, rng);
+                        }
                         all_ok = false;
                         break;
                     }
@@ -2126,14 +2233,13 @@ public:
             }
             if (stop_now) break;
 
-            // Adaptive DFlash 2 bypass: if sampled acceptance falls below M=1 break-even (~2.2),
-            // compact accepted tree slots, commit taps, and run fast raw M=1 bursts (64->128->256)!
+            // Adaptive DFlash 2 bypass: break-even vs M=1 (~47ms) is ~1.95 tokens/round!
             bool enter_bypass = false;
             if (!greedy) {
                 if (probing_after_bypass) {
                     if (n_emit >= 3u) {
                         probing_after_bypass = false;
-                        ema_al = 3.2;
+                        ema_al = 3.0;
                         df_rounds_streak = 0;
                         bypass_burst_len = 64;
                     } else {
@@ -2143,7 +2249,7 @@ public:
                 } else {
                     ema_al = 0.75 * ema_al + 0.25 * (double)n_emit;
                     df_rounds_streak++;
-                    if (df_rounds_streak >= 4 && ema_al < 2.20) {
+                    if (df_rounds_streak >= 4 && ema_al < 1.95) {
                         enter_bypass = true;
                         bypass_burst_len = 64;
                     }

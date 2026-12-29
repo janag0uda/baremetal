@@ -2218,9 +2218,84 @@ int main() {
                 test_q8_matmul("mg_qgemm_prefill_64x64_q8", "MuseGlimmer Q8 Prefill64 (75,192x512)",
                                75, 192, 512, MTLSizeMake((192 + 63) / 64, (75 + 63) / 64, 1), MTLSizeMake(128, 1, 1), true, 8e-3);
 
-                // 9. mg_qgemm_q8_amx16n_sk4 (M=8, N=256, K=512 — 16 rows/TG, Split-K4)
+                // 9. mg_qgemm_q8_amx16n_sk4 & sk2 (M=8, N=256, K=512 — 16 rows/TG)
                 test_q8_matmul("mg_qgemm_q8_amx16n_sk4", "MuseGlimmer Q8 AMX16N SK4 (8,256x512)",
                                8, 256, 512, MTLSizeMake((256 + 15) / 16, 1, 1), MTLSizeMake(128, 1, 1), true, 3e-3);
+                test_q8_matmul("mg_qgemm_q8_amx16n_sk2", "MuseGlimmer Q8 AMX16N SK2 (8,256x512)",
+                               8, 256, 512, MTLSizeMake((256 + 15) / 16, 1, 1), MTLSizeMake(64, 1, 1), true, 3e-3);
+
+                // 9b. Fused Gate+Up+SwiGLU (M=1 GEMV & M=8 AMX8 SK4)
+                {
+                    const uint32_t N = 256, K = 512, NG = K / 64, KU = K / 4;
+                    std::vector<uint32_t> Wg(N * KU), Wu(N * KU);
+                    std::vector<uint16_t> Sg(N * NG), Bg(N * NG), Su(N * NG), Bu(N * NG);
+                    for (uint32_t r = 0; r < N; ++r) {
+                        for (uint32_t g = 0; g < NG; ++g) {
+                            Sg[r * NG + g] = f32_to_bf16(0.01f); Bg[r * NG + g] = f32_to_bf16(-1.28f);
+                            Su[r * NG + g] = f32_to_bf16(0.01f); Bu[r * NG + g] = f32_to_bf16(-1.28f);
+                        }
+                        for (uint32_t u = 0; u < KU; ++u) { Wg[r * KU + u] = rng(); Wu[r * KU + u] = rng(); }
+                    }
+                    auto make_buf = [&](const void* data, size_t sz) {
+                        id<MTLBuffer> b = [dev newBufferWithLength:sz options:MTLResourceStorageModeShared];
+                        std::memcpy([b contents], data, sz);
+                        return b;
+                    };
+                    id<MTLBuffer> bWg = make_buf(Wg.data(), Wg.size() * 4), bSg = make_buf(Sg.data(), Sg.size() * 2), bBg = make_buf(Bg.data(), Bg.size() * 2);
+                    id<MTLBuffer> bWu = make_buf(Wu.data(), Wu.size() * 4), bSu = make_buf(Su.data(), Su.size() * 2), bBu = make_buf(Bu.data(), Bu.size() * 2);
+
+                    for (uint32_t M : {1u, 8u}) {
+                        std::vector<__fp16> x_h(M * K);
+                        for (auto& v : x_h) v = (__fp16)(ud(rng) * 0.5f);
+                        id<MTLBuffer> bX = make_buf(x_h.data(), x_h.size() * 2);
+                        id<MTLBuffer> bOut = [dev newBufferWithLength:M * N * 2 options:MTLResourceStorageModeShared];
+                        const char* kname = (M == 1u) ? "mg_qgemv_q8_g64_gate_up_swiglu" : "mg_qgemm_q8_amx8_gate_up_swiglu";
+                        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:[mg_lib newFunctionWithName:[NSString stringWithUTF8String:kname]] error:nil];
+                        id<MTLCommandBuffer> cb = [queue commandBuffer];
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                        [enc setComputePipelineState:pso];
+                        [enc setBuffer:bX offset:0 atIndex:0];
+                        [enc setBuffer:bWg offset:0 atIndex:1]; [enc setBuffer:bSg offset:0 atIndex:2]; [enc setBuffer:bBg offset:0 atIndex:3];
+                        [enc setBuffer:bWu offset:0 atIndex:4]; [enc setBuffer:bSu offset:0 atIndex:5]; [enc setBuffer:bBu offset:0 atIndex:6];
+                        [enc setBuffer:bOut offset:0 atIndex:7];
+                        [enc setBytes:&N length:4 atIndex:8]; [enc setBytes:&K length:4 atIndex:9];
+                        if (M == 1u) {
+                            [enc dispatchThreadgroups:MTLSizeMake((N + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                        } else {
+                            [enc setBytes:&M length:4 atIndex:10];
+                            [enc dispatchThreadgroups:MTLSizeMake((N + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        }
+                        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+
+                        const __fp16* got = (const __fp16*)[bOut contents];
+                        double max_err = 0.0;
+                        for (uint32_t m = 0; m < M; ++m) {
+                            for (uint32_t r = 0; r < N; ++r) {
+                                double gv = 0.0, uv = 0.0;
+                                for (uint32_t g = 0; g < NG; ++g) {
+                                    double sg = bf16_to_f32(Sg[r * NG + g]), bg = bf16_to_f32(Bg[r * NG + g]);
+                                    double su = bf16_to_f32(Su[r * NG + g]), bu = bf16_to_f32(Bu[r * NG + g]);
+                                    for (uint32_t c = 0; c < 64; ++c) {
+                                        uint32_t k = g * 64 + c;
+                                        double xv = (double)x_h[m * K + k];
+                                        uint32_t wg_b = (Wg[r * KU + (k >> 2)] >> ((k & 3) * 8)) & 0xFFu;
+                                        uint32_t wu_b = (Wu[r * KU + (k >> 2)] >> ((k & 3) * 8)) & 0xFFu;
+                                        gv += xv * (wg_b * sg + bg);
+                                        uv += xv * (wu_b * su + bu);
+                                    }
+                                }
+                                double ref = (gv / (1.0 + std::exp(-gv))) * uv;
+                                double scale_ref = std::max(1.0, std::abs(ref) + std::abs(gv) + std::abs(uv));
+                                double rel = std::abs((double)got[m * N + r] - ref) / scale_ref;
+                                max_err = std::max(max_err, rel);
+                            }
+                        }
+                        bool ok = (max_err < (M == 1u ? 5e-3 : 8e-3));
+                        printf("[%s] %-36s rel_err=%.2e\n", ok ? "PASS" : "FAIL",
+                               M == 1u ? "MuseGlimmer Fused GU+SwiGLU (M=1)" : "MuseGlimmer Fused GU+SwiGLU (M=8)", max_err);
+                        if (!ok) ++fails;
+                    }
+                }
 
                 // 10. mg_lm_head_m1_q8 (V=2048, H=256, 64t, softcap + exact argmax!)
                 {
