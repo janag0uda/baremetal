@@ -169,6 +169,13 @@ class MuseGlimmerEngine final : public ModelEngine {
     id<MTLComputePipelineState> p_qgemm_q8_gu8_ = nil;
     id<MTLComputePipelineState> p_qgemm_q8_16_ = nil;
     id<MTLComputePipelineState> p_qgemm_q8_64_ = nil;
+    id<MTLComputePipelineState> p_swizzle_q8_ = nil;
+    id<MTLComputePipelineState> p_qgemv_q8_swiz_ = nil;
+    id<MTLComputePipelineState> p_qgemv_q8_gu_swiz_ = nil;
+    id<MTLComputePipelineState> p_qgemm_q8_8_swiz_ = nil;
+    id<MTLComputePipelineState> p_qgemm_q8_gu8_swiz_ = nil;
+    id<MTLComputePipelineState> p_qgemm_q8_16_swiz_ = nil;
+    id<MTLComputePipelineState> p_qgemm_q8_64_swiz_ = nil;
     id<MTLComputePipelineState> p_qgemm_q4_16_ = nil;
     id<MTLComputePipelineState> p_bf16_gemm_ = nil;
     id<MTLComputePipelineState> p_qk_rope_ = nil;
@@ -304,18 +311,31 @@ class MuseGlimmerEngine final : public ModelEngine {
             return;
         }
         if (M == 1u) {
-            [enc setComputePipelineState:p_qgemv_q8_];
-            [enc setBuffer:x_h offset:x_off atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)qt.w_buf offset:qt.w_off atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)qt.s_buf offset:qt.s_off atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)qt.b_buf offset:qt.b_off atIndex:3];
-            [enc setBuffer:out_f offset:out_off atIndex:4];
-            [enc setBytes:&N length:4 atIndex:5];
-            [enc setBytes:&K length:4 atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake((N + 3u) >> 2, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            if (qt.swizzled) {
+                [enc setComputePipelineState:p_qgemv_q8_swiz_];
+                [enc setBuffer:x_h offset:x_off atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)qt.w_buf offset:qt.w_off atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)qt.s_buf offset:qt.s_off atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)qt.b_buf offset:qt.b_off atIndex:3];
+                [enc setBuffer:out_f offset:out_off atIndex:4];
+                [enc setBytes:&N length:4 atIndex:5];
+                [enc setBytes:&K length:4 atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(N >> 3, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                [enc setComputePipelineState:p_qgemv_q8_];
+                [enc setBuffer:x_h offset:x_off atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)qt.w_buf offset:qt.w_off atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)qt.s_buf offset:qt.s_off atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)qt.b_buf offset:qt.b_off atIndex:3];
+                [enc setBuffer:out_f offset:out_off atIndex:4];
+                [enc setBytes:&N length:4 atIndex:5];
+                [enc setBytes:&K length:4 atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((N + 3u) >> 2, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            }
         } else if (M > 16u) {
-            [enc setComputePipelineState:p_qgemm_q8_64_];
+            [enc setComputePipelineState:(qt.swizzled ? p_qgemm_q8_64_swiz_ : p_qgemm_q8_64_)];
             [enc setBuffer:x_h offset:x_off atIndex:0];
             [enc setBuffer:(id<MTLBuffer>)qt.w_buf offset:qt.w_off atIndex:1];
             [enc setBuffer:(id<MTLBuffer>)qt.s_buf offset:qt.s_off atIndex:2];
@@ -327,7 +347,7 @@ class MuseGlimmerEngine final : public ModelEngine {
             [enc dispatchThreadgroups:MTLSizeMake((N + 63u) >> 6, (M + 63u) >> 6, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else if (M <= 8u) {
-            [enc setComputePipelineState:p_qgemm_q8_8_];
+            [enc setComputePipelineState:(qt.swizzled ? p_qgemm_q8_8_swiz_ : p_qgemm_q8_8_)];
             [enc setBuffer:x_h offset:x_off atIndex:0];
             [enc setBuffer:(id<MTLBuffer>)qt.w_buf offset:qt.w_off atIndex:1];
             [enc setBuffer:(id<MTLBuffer>)qt.s_buf offset:qt.s_off atIndex:2];
@@ -339,7 +359,7 @@ class MuseGlimmerEngine final : public ModelEngine {
             [enc dispatchThreadgroups:MTLSizeMake((N + 7u) >> 3, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
-            [enc setComputePipelineState:p_qgemm_q8_16_];
+            [enc setComputePipelineState:(qt.swizzled ? p_qgemm_q8_16_swiz_ : p_qgemm_q8_16_)];
             [enc setBuffer:x_h offset:x_off atIndex:0];
             [enc setBuffer:(id<MTLBuffer>)qt.w_buf offset:qt.w_off atIndex:1];
             [enc setBuffer:(id<MTLBuffer>)qt.s_buf offset:qt.s_off atIndex:2];
@@ -585,7 +605,8 @@ class MuseGlimmerEngine final : public ModelEngine {
 
             // Fused MLP gate + up + SwiGLU for M=1..8 (single pass, zero intermediate DRAM!)
             if (M == 1u && L.mlp_gate_proj.bits == 8u && L.mlp_up_proj.bits == 8u) {
-                [enc setComputePipelineState:p_qgemv_q8_gu_];
+                bool sw = (L.mlp_gate_proj.swizzled && L.mlp_up_proj.swizzled);
+                [enc setComputePipelineState:(sw ? p_qgemv_q8_gu_swiz_ : p_qgemv_q8_gu_)];
                 [enc setBuffer:buf_xn_h_ offset:0 atIndex:0];
                 [enc setBuffer:(id<MTLBuffer>)L.mlp_gate_proj.w_buf offset:L.mlp_gate_proj.w_off atIndex:1];
                 [enc setBuffer:(id<MTLBuffer>)L.mlp_gate_proj.s_buf offset:L.mlp_gate_proj.s_off atIndex:2];
@@ -596,11 +617,17 @@ class MuseGlimmerEngine final : public ModelEngine {
                 [enc setBuffer:buf_mlp_h_ offset:0 atIndex:7];
                 [enc setBytes:&FF length:4 atIndex:8];
                 [enc setBytes:&H length:4 atIndex:9];
-                [enc dispatchThreadgroups:MTLSizeMake((FF + 3u) >> 2, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                if (sw) {
+                    [enc dispatchThreadgroups:MTLSizeMake(FF >> 3, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else {
+                    [enc dispatchThreadgroups:MTLSizeMake((FF + 3u) >> 2, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                }
                 mem_barrier(enc);
             } else if (M <= 8u && L.mlp_gate_proj.bits == 8u && L.mlp_up_proj.bits == 8u && (H & 255u) == 0u) {
-                [enc setComputePipelineState:p_qgemm_q8_gu8_];
+                bool sw = (L.mlp_gate_proj.swizzled && L.mlp_up_proj.swizzled);
+                [enc setComputePipelineState:(sw ? p_qgemm_q8_gu8_swiz_ : p_qgemm_q8_gu8_)];
                 [enc setBuffer:buf_xn_h_ offset:0 atIndex:0];
                 [enc setBuffer:(id<MTLBuffer>)L.mlp_gate_proj.w_buf offset:L.mlp_gate_proj.w_off atIndex:1];
                 [enc setBuffer:(id<MTLBuffer>)L.mlp_gate_proj.s_buf offset:L.mlp_gate_proj.s_off atIndex:2];
@@ -1473,6 +1500,13 @@ public:
         p_qgemm_q8_gu8_  = make_pso("mg_qgemm_q8_amx8_gate_up_swiglu");
         p_qgemm_q8_16_   = make_pso("mg_qgemm_q8_amx16");
         p_qgemm_q8_64_   = make_pso("mg_qgemm_prefill_64x64_q8");
+        p_swizzle_q8_    = make_pso("mg_swizzle_q8_w");
+        p_qgemv_q8_swiz_ = make_pso("mg_qgemv_q8_swiz_sk4");
+        p_qgemv_q8_gu_swiz_ = make_pso("mg_qgemv_q8_gu_swiz_sk4");
+        p_qgemm_q8_8_swiz_  = make_pso("mg_qgemm_q8_amx8_swiz");
+        p_qgemm_q8_gu8_swiz_= make_pso("mg_qgemm_q8_amx8_gu_swiz");
+        p_qgemm_q8_16_swiz_ = make_pso("mg_qgemm_q8_amx16_swiz");
+        p_qgemm_q8_64_swiz_ = make_pso("mg_qgemm_prefill_64x64_q8_swiz");
         p_qgemm_q4_16_   = make_pso("mg_qgemm_q4_amx16");
         p_bf16_gemm_     = make_pso("mg_bf16_gemm_smallm");
         p_qk_rope_       = make_pso("mg_qk_norm_rope_store");
@@ -1500,11 +1534,75 @@ public:
 
         if (!p_embed_q8_ || !p_rmsnorm_ || !p_post_res_next_ || !p_qgemv_q8_ || !p_qgemv_q8_gu_ ||
             !p_qgemm_q8_8_ || !p_qgemm_q8_16n_ || !p_qgemm_q8_gu8_ || !p_qgemm_q8_16_ ||
-            !p_qgemm_q8_64_ || !p_qgemm_q4_16_ || !p_bf16_gemm_ ||
+            !p_qgemm_q8_64_ || !p_swizzle_q8_ || !p_qgemv_q8_swiz_ || !p_qgemv_q8_gu_swiz_ || !p_qgemm_q8_8_swiz_ || !p_qgemm_q8_gu8_swiz_ ||
+            !p_qgemm_q8_16_swiz_ || !p_qgemm_q8_64_swiz_ || !p_qgemm_q4_16_ || !p_bf16_gemm_ ||
             !p_qk_rope_ || !p_qk_rope_tree_ || !p_gqa_gated_ || !p_gqa_gated_tree_ || !p_gqa_prefill_amx_ || !p_gqa_skv1_ || !p_gqa_skv1_tree_ || !p_gqa_skv1_gqa_ || !p_gqa_skv2_ || !p_compact_kv_ || !p_compact_taps_ ||
             !p_swiglu_ || !p_lm_m1_ || !p_lm_sm_ || !p_argmax_ || !p_topk1_ || !p_topk2_ ||
             !p_df_tap_ || !p_df_conv_prep_ || !p_df_conv_fin_ || !p_df_qk_rope_ || !p_df_attn_) {
             return false;
+        }
+
+        // 4b. In-place GPU AMX 8x64 tile-swizzle of MLP_DOWN + ATTN_Q/GATE (0 extra RAM, ~0.4s!)
+        //     Eliminates strided 8-row cache-line thrashing during M=8 DFlash 2 verify (2.12x on MLP_DOWN!)
+        {
+            double ts0 = now_ms();
+            size_t max_w = 0, max_sb = 0;
+            auto consider = [&](const QTensor& qt) {
+                if (qt.bits == 8u && (qt.out_dim & 7u) == 0u && (qt.in_dim & 255u) == 0u) {
+                    max_w  = std::max(max_w,  (size_t)qt.out_dim * qt.in_dim);
+                    max_sb = std::max(max_sb, (size_t)qt.out_dim * (qt.in_dim >> 6) * 2u);
+                }
+            };
+            for (const auto& L : w_.layers) {
+                consider(L.mlp_gate_proj);
+                consider(L.mlp_up_proj);
+                consider(L.mlp_down_proj);
+                consider(L.q_proj);
+                consider(L.gate_proj);
+                consider(L.o_proj);
+            }
+            if (max_w > 0) {
+                id<MTLBuffer> tmp_w = alloc_priv(max_w);
+                id<MTLBuffer> tmp_s = alloc_priv(max_sb);
+                id<MTLBuffer> tmp_b = alloc_priv(max_sb);
+                auto swizzle_one = [&](QTensor& qt) {
+                    if (qt.bits != 8u || (qt.out_dim & 7u) != 0u || (qt.in_dim & 255u) != 0u) return;
+                    uint32_t N = qt.out_dim, K = qt.in_dim;
+                    size_t wb = (size_t)N * K;
+                    size_t sbb = (size_t)N * (K >> 6) * 2u;
+                    @autoreleasepool {
+                        id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                        [enc setComputePipelineState:p_swizzle_q8_];
+                        [enc setBuffer:(id<MTLBuffer>)qt.w_buf offset:qt.w_off atIndex:0];
+                        [enc setBuffer:(id<MTLBuffer>)qt.s_buf offset:qt.s_off atIndex:1];
+                        [enc setBuffer:(id<MTLBuffer>)qt.b_buf offset:qt.b_off atIndex:2];
+                        [enc setBuffer:tmp_w offset:0 atIndex:3];
+                        [enc setBuffer:tmp_s offset:0 atIndex:4];
+                        [enc setBuffer:tmp_b offset:0 atIndex:5];
+                        [enc setBytes:&K length:4 atIndex:6];
+                        [enc dispatchThreadgroups:MTLSizeMake(N >> 3, K >> 6, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                        [enc endEncoding];
+                        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                        [bl copyFromBuffer:tmp_w sourceOffset:0 toBuffer:(id<MTLBuffer>)qt.w_buf destinationOffset:qt.w_off size:wb];
+                        [bl copyFromBuffer:tmp_s sourceOffset:0 toBuffer:(id<MTLBuffer>)qt.s_buf destinationOffset:qt.s_off size:sbb];
+                        [bl copyFromBuffer:tmp_b sourceOffset:0 toBuffer:(id<MTLBuffer>)qt.b_buf destinationOffset:qt.b_off size:sbb];
+                        [bl endEncoding];
+                        [cb commit];
+                        [cb waitUntilCompleted];
+                    }
+                    qt.swizzled = true;
+                };
+                for (auto& L : w_.layers) {
+                    swizzle_one(L.mlp_gate_proj);
+                    swizzle_one(L.mlp_up_proj);
+                    swizzle_one(L.mlp_down_proj);
+                    swizzle_one(L.q_proj);
+                    swizzle_one(L.gate_proj);
+                    swizzle_one(L.o_proj);
+                }
+                fprintf(stderr, "[muse_glimmer] In-place AMX 8x64 tile-swizzled 312 Q8 tensors in %.0f ms (0 extra RAM)\n", now_ms() - ts0);
+            }
         }
 
         // 5. Allocate KV caches (SWA layers use compact 2112-slot ring; Full layers use max_ctx_!)

@@ -2297,6 +2297,83 @@ int main() {
                     }
                 }
 
+                // 9c. AMX 8x64 Tile-Swizzled Q8 Kernels (M=1, M=8, M=16, Prefill M=75)
+                {
+                    const uint32_t N = 256, K = 512, NG = K / 64, KU = K / 4;
+                    std::vector<uint32_t> W(N * KU);
+                    std::vector<uint16_t> S(N * NG), B(N * NG);
+                    for (uint32_t r = 0; r < N; ++r) {
+                        for (uint32_t g = 0; g < NG; ++g) {
+                            S[r * NG + g] = f32_to_bf16(0.01f); B[r * NG + g] = f32_to_bf16(-1.28f);
+                        }
+                        for (uint32_t u = 0; u < KU; ++u) W[r * KU + u] = rng();
+                    }
+                    auto make_buf = [&](const void* data, size_t sz) {
+                        id<MTLBuffer> b = [dev newBufferWithLength:sz options:MTLResourceStorageModeShared];
+                        std::memcpy([b contents], data, sz);
+                        return b;
+                    };
+                    id<MTLBuffer> bW0 = make_buf(W.data(), W.size() * 4);
+                    id<MTLBuffer> bS0 = make_buf(S.data(), S.size() * 2);
+                    id<MTLBuffer> bB0 = make_buf(B.data(), B.size() * 2);
+                    id<MTLBuffer> bWs = [dev newBufferWithLength:W.size() * 4 options:MTLResourceStorageModeShared];
+                    id<MTLBuffer> bSs = [dev newBufferWithLength:S.size() * 2 options:MTLResourceStorageModeShared];
+                    id<MTLBuffer> bBs = [dev newBufferWithLength:B.size() * 2 options:MTLResourceStorageModeShared];
+                    {
+                        id<MTLComputePipelineState> psw = [dev newComputePipelineStateWithFunction:[mg_lib newFunctionWithName:@"mg_swizzle_q8_w"] error:nil];
+                        id<MTLCommandBuffer> cb = [queue commandBuffer];
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                        [enc setComputePipelineState:psw];
+                        [enc setBuffer:bW0 offset:0 atIndex:0]; [enc setBuffer:bS0 offset:0 atIndex:1]; [enc setBuffer:bB0 offset:0 atIndex:2];
+                        [enc setBuffer:bWs offset:0 atIndex:3]; [enc setBuffer:bSs offset:0 atIndex:4]; [enc setBuffer:bBs offset:0 atIndex:5];
+                        [enc setBytes:&K length:4 atIndex:6];
+                        [enc dispatchThreadgroups:MTLSizeMake(N >> 3, K >> 6, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    }
+
+                    auto run_swiz = [&](const char* kname, const char* lbl, uint32_t M, MTLSize grid, bool hasM, double tol) {
+                        std::vector<__fp16> x_h(M * K);
+                        for (auto& v : x_h) v = (__fp16)(ud(rng) * 0.5f);
+                        id<MTLBuffer> bX = make_buf(x_h.data(), x_h.size() * 2);
+                        id<MTLBuffer> bOut = [dev newBufferWithLength:M * N * 4 options:MTLResourceStorageModeShared];
+                        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:[mg_lib newFunctionWithName:[NSString stringWithUTF8String:kname]] error:nil];
+                        id<MTLCommandBuffer> cb = [queue commandBuffer];
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                        [enc setComputePipelineState:pso];
+                        [enc setBuffer:bX offset:0 atIndex:0];
+                        [enc setBuffer:bWs offset:0 atIndex:1]; [enc setBuffer:bSs offset:0 atIndex:2]; [enc setBuffer:bBs offset:0 atIndex:3];
+                        [enc setBuffer:bOut offset:0 atIndex:4];
+                        [enc setBytes:&N length:4 atIndex:5]; [enc setBytes:&K length:4 atIndex:6];
+                        if (hasM) [enc setBytes:&M length:4 atIndex:7];
+                        [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+
+                        const float* got = (const float*)[bOut contents];
+                        double max_err = 0.0;
+                        for (uint32_t m = 0; m < M; ++m) {
+                            for (uint32_t r = 0; r < N; ++r) {
+                                double acc = 0.0;
+                                for (uint32_t g = 0; g < NG; ++g) {
+                                    double sc = bf16_to_f32(S[r * NG + g]), bi = bf16_to_f32(B[r * NG + g]);
+                                    for (uint32_t c = 0; c < 64; ++c) {
+                                        uint32_t k = g * 64 + c;
+                                        uint32_t wb = (W[r * KU + (k >> 2)] >> ((k & 3) * 8)) & 0xFFu;
+                                        acc += (double)x_h[m * K + k] * (wb * sc + bi);
+                                    }
+                                }
+                                max_err = std::max(max_err, std::abs((double)got[m * N + r] - acc));
+                            }
+                        }
+                        bool ok = (max_err < tol);
+                        printf("[%s] %-36s max_err=%.2e\n", ok ? "PASS" : "FAIL", lbl, max_err);
+                        if (!ok) ++fails;
+                    };
+                    run_swiz("mg_qgemv_q8_swiz_sk4",         "MuseGlimmer Q8 Swiz GEMV (M=1)",      1,  MTLSizeMake(N >> 3, 1, 1), false, 3e-3);
+                    run_swiz("mg_qgemm_q8_amx8_swiz",        "MuseGlimmer Q8 Swiz AMX8 (M=8)",      8,  MTLSizeMake(N >> 3, 1, 1), true,  8e-3);
+                    run_swiz("mg_qgemm_q8_amx16_swiz",       "MuseGlimmer Q8 Swiz AMX16 (M=16)",    16, MTLSizeMake(N >> 3, 1, 1), true,  8e-3);
+                    run_swiz("mg_qgemm_prefill_64x64_q8_swiz","MuseGlimmer Q8 Swiz Prefill (M=75)", 75, MTLSizeMake((N+63)/64, (75+63)/64, 1), true, 8e-3);
+                }
+
                 // 10. mg_lm_head_m1_q8 (V=2048, H=256, 64t, softcap + exact argmax!)
                 {
                     const uint32_t V = 2048, H = 256, NG = H / 64, KU = H / 4, save_lg = 1;

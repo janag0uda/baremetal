@@ -25,6 +25,7 @@ struct QTensor {
     uint32_t out_dim = 0;
     uint32_t in_dim = 0;
     uint32_t bits = 8; // 8 or 4
+    bool swizzled = false;
     bool valid() const { return w_buf != nullptr && s_buf != nullptr && b_buf != nullptr; }
 };
 
