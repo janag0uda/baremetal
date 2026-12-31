@@ -2546,6 +2546,146 @@ int main() {
                 }
             }
         }
+
+        // ================================================================
+        // MiniCPM-o 5.5 Metal Kernel Parity Tests (LLM Q8 + Omni BF16)
+        // ================================================================
+        {
+            printf("\n--- MiniCPM-o 5.5 Kernel Parity Tests ---\n");
+            NSError* mc_err = nil;
+            NSString* mc_src = [NSString stringWithContentsOfFile:@"src/models/minicpmo/kernels.metal" encoding:NSUTF8StringEncoding error:&mc_err];
+            MTLCompileOptions* mc_opts = [MTLCompileOptions new];
+            mc_opts.mathMode = MTLMathModeFast;
+            id<MTLLibrary> mc_lib = mc_src ? [dev newLibraryWithSource:mc_src options:mc_opts error:&mc_err] : nil;
+            if (!mc_lib) {
+                printf("[FAIL] MiniCPM-o kernels.metal compile: %s\n", mc_err ? [[mc_err localizedDescription] UTF8String] : "?");
+                ++fails;
+            } else {
+                std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+                auto mc_pso = [&](const char* name) -> id<MTLComputePipelineState> {
+                    id<MTLFunction> fn = [mc_lib newFunctionWithName:[NSString stringWithUTF8String:name]];
+                    NSError* e = nil;
+                    return fn ? [dev newComputePipelineStateWithFunction:fn error:&e] : nil;
+                };
+
+                // 1. mc_rmsnorm_m1 (D=2048, centered 1+w RMSNorm)
+                {
+                    const uint32_t D = 2048;
+                    const float eps = 1e-6f, norm_off = 1.0f;
+                    std::vector<float> x(D);
+                    std::vector<uint16_t> w(D);
+                    for (uint32_t i = 0; i < D; ++i) { x[i] = ud(rng); w[i] = f32_to_bf16(ud(rng) * 0.2f); }
+                    double ss = 0.0;
+                    for (float v : x) ss += (double)v * v;
+                    double inv = 1.0 / std::sqrt(ss / D + eps);
+                    std::vector<double> ref(D);
+                    for (uint32_t i = 0; i < D; ++i) ref[i] = (double)x[i] * inv * ((double)bf16_to_f32(w[i]) + 1.0);
+
+                    id<MTLBuffer> bx = to_buf(x.data(), D * 4);
+                    id<MTLBuffer> bw = to_buf(w.data(), D * 2);
+                    id<MTLBuffer> bo = to_buf(nullptr, D * 4);
+                    id<MTLBuffer> boh = to_buf(nullptr, D * 2);
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:mc_pso("mc_rmsnorm_m1")];
+                    [enc setBuffer:bx offset:0 atIndex:0]; [enc setBuffer:bw offset:0 atIndex:1];
+                    [enc setBuffer:bo offset:0 atIndex:2]; [enc setBuffer:boh offset:0 atIndex:3];
+                    [enc setBytes:&D length:4 atIndex:4]; [enc setBytes:&eps length:4 atIndex:5];
+                    [enc setBytes:&norm_off length:4 atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    const float* got = (const float*)[bo contents];
+                    double max_err = 0.0;
+                    for (uint32_t i = 0; i < D; ++i) max_err = std::max(max_err, std::fabs((double)got[i] - ref[i]));
+                    bool ok = max_err < 1e-4;
+                    printf("[%s] %-36s max_err=%.2e\n", ok ? "PASS" : "FAIL", "MiniCPM-o Centered RMSNorm (1+w)", max_err);
+                    if (!ok) ++fails;
+                }
+
+                // 2. mc_qgemm_prefill_sgmm64_q8 (M=37, N=128, K=256)
+                {
+                    const uint32_t M = 37, N = 128, K = 256, NG = K / 64, KU = K / 4, op = 0;
+                    std::vector<float> x((size_t)M * K);
+                    for (auto& v : x) v = ud(rng) * 0.5f;
+                    std::vector<uint32_t> W((size_t)N * KU);
+                    std::vector<uint16_t> S((size_t)N * NG), B((size_t)N * NG);
+                    for (uint32_t r = 0; r < N; ++r) {
+                        for (uint32_t g = 0; g < NG; ++g) {
+                            S[r * NG + g] = f32_to_bf16(0.01f);
+                            B[r * NG + g] = f32_to_bf16(-1.28f);
+                        }
+                        for (uint32_t u = 0; u < KU; ++u) W[r * KU + u] = rng();
+                    }
+                    id<MTLBuffer> bx = to_buf(x.data(), x.size() * 4);
+                    id<MTLBuffer> bw = to_buf(W.data(), W.size() * 4);
+                    id<MTLBuffer> bs = to_buf(S.data(), S.size() * 2);
+                    id<MTLBuffer> bb = to_buf(B.data(), B.size() * 2);
+                    id<MTLBuffer> bo = to_buf(nullptr, (size_t)M * N * 4);
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:mc_pso("mc_qgemm_prefill_sgmm64_q8")];
+                    [enc setBuffer:bx offset:0 atIndex:0]; [enc setBuffer:bw offset:0 atIndex:1];
+                    [enc setBuffer:bs offset:0 atIndex:2]; [enc setBuffer:bb offset:0 atIndex:3];
+                    [enc setBuffer:bo offset:0 atIndex:4]; [enc setBytes:&N length:4 atIndex:5];
+                    [enc setBytes:&K length:4 atIndex:6]; [enc setBytes:&M length:4 atIndex:7];
+                    [enc setBytes:&op length:4 atIndex:8];
+                    [enc dispatchThreadgroups:MTLSizeMake((N + 63) / 64, (M + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    const float* got = (const float*)[bo contents];
+                    double max_err = 0.0;
+                    for (uint32_t m = 0; m < M; ++m) {
+                        for (uint32_t r = 0; r < N; ++r) {
+                            double acc = 0.0;
+                            for (uint32_t k = 0; k < K; ++k) {
+                                uint32_t q = (W[r * KU + (k >> 2)] >> ((k & 3) * 8)) & 0xFFu;
+                                double wv = q * bf16_to_f32(S[r * NG + (k >> 6)]) + bf16_to_f32(B[r * NG + (k >> 6)]);
+                                acc += (double)x[m * K + k] * wv;
+                            }
+                            max_err = std::max(max_err, std::fabs((double)got[m * N + r] - acc));
+                        }
+                    }
+                    bool ok = max_err < 1e-2;
+                    printf("[%s] %-36s max_err=%.2e\n", ok ? "PASS" : "FAIL", "MiniCPM-o AMX Q8 Prefill GEMM", max_err);
+                    if (!ok) ++fails;
+                }
+
+                // 3. mc_bf16_gemm (Omni Vision/Audio/TTS AMX BF16 GEMM + bias + GELU-tanh)
+                {
+                    struct P { uint32_t M, N, K, has_bias, act_mode, add_res, w_is_f32; };
+                    P p{29, 96, 128, 1, 1, 0, 0};
+                    std::vector<float> x((size_t)p.M * p.K);
+                    std::vector<uint16_t> W((size_t)p.N * p.K), b(p.N);
+                    for (auto& v : x) v = ud(rng) * 0.5f;
+                    for (auto& v : W) v = f32_to_bf16(ud(rng) * 0.2f);
+                    for (auto& v : b) v = f32_to_bf16(ud(rng) * 0.1f);
+                    id<MTLBuffer> bx = to_buf(x.data(), x.size() * 4);
+                    id<MTLBuffer> bw = to_buf(W.data(), W.size() * 2);
+                    id<MTLBuffer> bb = to_buf(b.data(), b.size() * 2);
+                    id<MTLBuffer> bo = to_buf(nullptr, (size_t)p.M * p.N * 4);
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:mc_pso("mc_bf16_gemm")];
+                    [enc setBuffer:bx offset:0 atIndex:0]; [enc setBuffer:bw offset:0 atIndex:1];
+                    [enc setBuffer:bb offset:0 atIndex:2]; [enc setBuffer:bo offset:0 atIndex:3];
+                    [enc setBytes:&p length:sizeof(p) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake((p.N + 31) / 32, (p.M + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    const float* got = (const float*)[bo contents];
+                    double max_err = 0.0;
+                    for (uint32_t m = 0; m < p.M; ++m) {
+                        for (uint32_t r = 0; r < p.N; ++r) {
+                            double acc = bf16_to_f32(b[r]);
+                            for (uint32_t k = 0; k < p.K; ++k) acc += (double)x[m * p.K + k] * bf16_to_f32(W[r * p.K + k]);
+                            double ref = 0.5 * acc * (1.0 + std::tanh(0.7978845608 * (acc + 0.044715 * acc * acc * acc)));
+                            max_err = std::max(max_err, std::fabs((double)got[m * p.N + r] - ref));
+                        }
+                    }
+                    bool ok = max_err < 3e-3;
+                    printf("[%s] %-36s max_err=%.2e\n", ok ? "PASS" : "FAIL", "MiniCPM-o Omni BF16 AMX GEMM+GELU", max_err);
+                    if (!ok) ++fails;
+                }
+            }
+        }
     }
 
     printf("\n=== SUMMARY: %s (%d failures) ===\n", fails == 0 ? "ALL TESTS PASSED" : "FAILED", fails);

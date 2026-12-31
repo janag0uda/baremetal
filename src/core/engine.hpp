@@ -83,6 +83,7 @@ inline ModelArch detect_arch(const std::string& model_dir) {
         if (mt == "qwen4_exp" || tmt == "qwen4_exp_text") return ModelArch::Qwen38FlashNext;
         if (mt == "nemochonk" || mt == "mistral_large5" || tmt == "nemochonk") return ModelArch::NemoChonk;
         if (mt == "muse_glimmer" || tmt == "muse_glimmer_text") return ModelArch::MuseGlimmer;
+        if (mt == "minicpmo" || mt == "minicpmo5_5" || tmt == "qwen3_5_moe_text") return ModelArch::MiniCPMO;
         // Fallback by architectures array
         if (j.contains("architectures") && j["architectures"].is_arr() && !j["architectures"].arr.empty()) {
             std::string arch = j["architectures"].arr[0].as_str();
@@ -90,6 +91,7 @@ inline ModelArch detect_arch(const std::string& model_dir) {
             if (arch.find("Qwen4Exp") != std::string::npos) return ModelArch::Qwen38FlashNext;
             if (arch.find("NemoChonk") != std::string::npos || arch.find("MistralLarge5") != std::string::npos) return ModelArch::NemoChonk;
             if (arch.find("MuseGlimmer") != std::string::npos) return ModelArch::MuseGlimmer;
+            if (arch.find("MiniCPMO") != std::string::npos) return ModelArch::MiniCPMO;
         }
     } catch (...) {}
     return ModelArch::Unknown;
@@ -101,6 +103,7 @@ std::unique_ptr<ModelEngine> create_flash_next_engine();
 std::unique_ptr<ModelEngine> create_nemochonk_engine();
 namespace acemusic { std::unique_ptr<ModelEngine> create_acemusic_engine(); }
 namespace muse_glimmer { std::unique_ptr<ModelEngine> create_muse_glimmer_engine(); }
+namespace minicpmo { std::unique_ptr<ModelEngine> create_minicpmo_engine(); }
 
 inline std::unique_ptr<ModelEngine> create_engine(ModelArch arch) {
     switch (arch) {
@@ -109,6 +112,7 @@ inline std::unique_ptr<ModelEngine> create_engine(ModelArch arch) {
         case ModelArch::NemoChonk: return create_nemochonk_engine();
         case ModelArch::AceMusic: return acemusic::create_acemusic_engine();
         case ModelArch::MuseGlimmer: return muse_glimmer::create_muse_glimmer_engine();
+        case ModelArch::MiniCPMO: return minicpmo::create_minicpmo_engine();
         default: return nullptr;
     }
 }

@@ -12,7 +12,8 @@ enum class ModelArch {
     Qwen38FlashNext,// qwen4_exp / qwen4_exp_text (Qwen3.8-Flash-Next: 48L, H=2560, E=512, top-10)
     NemoChonk,      // nemochonk / mistral_large5 (Mistral 5 Nano: 40B, H=3072, E=512, top-10, MXFP4+Q8)
     AceMusic,       // ace-music-v1-flash (ACE-Music-V1-Flash: Looped Qwen3.5 LM + Bidir DiT + Audio Decoder)
-    MuseGlimmer     // muse_glimmer / muse_glimmer_text (Muse-Glimmer-1.5-30B: 52L dense, H=6656, 32Q/2KV, DFlash2)
+    MuseGlimmer,    // muse_glimmer / muse_glimmer_text (Muse-Glimmer-1.5-30B: 52L dense, H=6656, 32Q/2KV, DFlash2)
+    MiniCPMO        // minicpmo (MiniCPM-o 5.5: 40L Qwen3.5-MoE + SigLIP Vision + Whisper Audio + 20L Llama TTS + CausalHiFT)
 };
 
 inline const char* arch_name(ModelArch a) {
@@ -22,6 +23,7 @@ inline const char* arch_name(ModelArch a) {
         case ModelArch::NemoChonk: return "nemochonk";
         case ModelArch::AceMusic: return "ace_music";
         case ModelArch::MuseGlimmer: return "muse_glimmer";
+        case ModelArch::MiniCPMO: return "minicpmo";
         default: return "unknown";
     }
 }
@@ -33,6 +35,7 @@ inline const char* arch_label(ModelArch a) {
         case ModelArch::NemoChonk: return "NemoChonk-Nano-95B-A7B";
         case ModelArch::AceMusic: return "ACE-Music-V1-Flash";
         case ModelArch::MuseGlimmer: return "Muse-Glimmer-1.5-30B";
+        case ModelArch::MiniCPMO: return "MiniCPM-o-5.5";
         default: return "Unknown";
     }
 }

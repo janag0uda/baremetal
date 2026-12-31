@@ -4,6 +4,7 @@
 #include "tokenizer.hpp"
 #include "types.hpp"
 #include "../models/acemusic/engine.hpp"
+#include "../models/minicpmo/engine.hpp"
 #include <arpa/inet.h>
 #include <atomic>
 #include <chrono>
@@ -901,7 +902,10 @@ class HttpServer {
         send_json(fd, 200, "OK", body);
     }
 
-    static std::string extract_content(const JsonValue& m, std::vector<ImageData>* images_out = nullptr) {
+    static std::string extract_content(const JsonValue& m,
+                                       std::vector<ImageData>* images_out = nullptr,
+                                       std::vector<minicpmo::AudioData>* audios_out = nullptr,
+                                       bool is_minicpmo = false) {
         if (!m.contains("content") || m["content"].is_null()) return "";
         if (m["content"].is_str()) return m["content"].as_str();
         if (m["content"].is_arr()) {
@@ -921,7 +925,7 @@ class HttpServer {
                         ImageData img;
                         if (!url.empty() && decode_image_source(url, img)) {
                             images_out->push_back(std::move(img));
-                            out += "<|vision_start|><|image_pad|><|vision_end|>";
+                            out += is_minicpmo ? "<image><unk></image>" : "<|vision_start|><|image_pad|><|vision_end|>";
                         }
                     } else if (ptype == "image" && images_out) {
                         std::string b64, mime = "image/png";
@@ -938,7 +942,23 @@ class HttpServer {
                             img.bytes = base64_decode(b64);
                             if (!img.bytes.empty()) {
                                 images_out->push_back(std::move(img));
-                                out += "<|vision_start|><|image_pad|><|vision_end|>";
+                                out += is_minicpmo ? "<image><unk></image>" : "<|vision_start|><|image_pad|><|vision_end|>";
+                            }
+                        }
+                    } else if (ptype == "input_audio" && audios_out) {
+                        std::string b64, fmt = "wav";
+                        if (part.contains("input_audio") && part["input_audio"].is_obj()) {
+                            const auto& ia = part["input_audio"];
+                            if (ia.contains("data") && ia["data"].is_str()) b64 = ia["data"].as_str();
+                            if (ia.contains("format") && ia["format"].is_str()) fmt = ia["format"].as_str();
+                        }
+                        if (!b64.empty()) {
+                            minicpmo::AudioData aud;
+                            aud.format = fmt;
+                            aud.bytes = base64_decode(b64);
+                            if (!aud.bytes.empty()) {
+                                audios_out->push_back(std::move(aud));
+                                out += is_minicpmo ? "<|audio|>" : "<|audio_pad|>";
                             }
                         }
                     } else if (part.contains("text") && part["text"].is_str()) {
@@ -1179,7 +1199,9 @@ class HttpServer {
     // Faithful Qwen4-35B-A3B chat_template.jinja renderer
     static std::string build_qwen4_chat_prompt(const JsonValue& req, const std::string& effort,
                                                size_t& out_sys_end_len, size_t& out_turn_end_len,
-                                               std::vector<ImageData>& images_out) {
+                                               std::vector<ImageData>& images_out,
+                                               std::vector<minicpmo::AudioData>* audios_out = nullptr,
+                                               bool is_minicpmo = false) {
         out_sys_end_len = 0;
         out_turn_end_len = 0;
 
@@ -1229,7 +1251,7 @@ class HttpServer {
             if (role == "developer") role = "system";
 
             if (role == "system" || role == "user") {
-                prompt += "<|im_start|>" + role + "\n" + extract_content(m, &images_out) + "<|im_end|>\n";
+                prompt += "<|im_start|>" + role + "\n" + extract_content(m, &images_out, audios_out, is_minicpmo) + "<|im_end|>\n";
             } else if (role == "assistant") {
                 std::string rc;
                 if (m.contains("reasoning_content") && m["reasoning_content"].is_str()) {
@@ -1480,9 +1502,10 @@ class HttpServer {
 
         size_t sys_end_len = 0, turn_end_len = 0;
         std::vector<ImageData> images;
+        std::vector<minicpmo::AudioData> audios;
         std::string full_prompt;
-        if (arch_ == ModelArch::Qwen4Moe) {
-            full_prompt = build_qwen4_chat_prompt(req, effort, sys_end_len, turn_end_len, images);
+        if (arch_ == ModelArch::Qwen4Moe || arch_ == ModelArch::MiniCPMO) {
+            full_prompt = build_qwen4_chat_prompt(req, effort, sys_end_len, turn_end_len, images, &audios, arch_ == ModelArch::MiniCPMO);
         } else if (arch_ == ModelArch::NemoChonk) {
             full_prompt = build_nemochonk_chat_prompt(req, effort, sys_end_len, turn_end_len);
         } else if (arch_ == ModelArch::MuseGlimmer) {
@@ -1554,9 +1577,15 @@ class HttpServer {
         }
 
         auto tp0 = Clock::now();
-        PrefillResult pf = (!images.empty() && info_.supports_vision)
-            ? engine_->prefill_multimodal(ids, images, sampling)
-            : engine_->prefill_cached(ids, checkpoint_hints, sampling);
+        PrefillResult pf;
+        if (auto* mc = dynamic_cast<minicpmo::MiniCPMOEngine*>(engine_.get());
+            mc && (!images.empty() || !audios.empty())) {
+            mc->prefill_omni(ids, images, audios, sampling, pf);
+        } else if (!images.empty() && info_.supports_vision) {
+            pf = engine_->prefill_multimodal(ids, images, sampling);
+        } else {
+            pf = engine_->prefill_cached(ids, checkpoint_hints, sampling);
+        }
         prefill_done.store(true, std::memory_order_release);
         if (keepalive_thr.joinable()) keepalive_thr.join();
         int32_t cur_tok = pf.first_token;
@@ -2095,6 +2124,49 @@ class HttpServer {
         busy_.store(false);
     }
 
+    void handle_audio_speech(int fd, const std::string& body) {
+        if (state_.load() != 2 || !engine_) {
+            send_json(fd, 503, "Service Unavailable", "{\"error\":{\"message\":\"Model is still loading\"}}");
+            return;
+        }
+        auto* mc = dynamic_cast<minicpmo::MiniCPMOEngine*>(engine_.get());
+        if (!mc) {
+            send_json(fd, 400, "Bad Request", "{\"error\":{\"message\":\"Active model does not support TTS (/v1/audio/speech)\"}}");
+            return;
+        }
+        JsonValue req;
+        try {
+            req = JsonParser::parse(body);
+        } catch (...) {
+            send_json(fd, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON\"}}");
+            return;
+        }
+        std::string input = req.contains("input") && req["input"].is_str() ? req["input"].as_str() : "";
+        if (input.empty()) {
+            send_json(fd, 400, "Bad Request", "{\"error\":{\"message\":\"Missing 'input' text\"}}");
+            return;
+        }
+        int max_toks = req.contains("max_tokens") ? (int)req["max_tokens"].as_int(250) : 250;
+        float temp = req.contains("temperature") ? (float)req["temperature"].as_double(0.7) : 0.7f;
+
+        std::lock_guard<std::mutex> lk(infer_mu_);
+        busy_.store(true);
+        minicpmo::TTSResult tts;
+        bool ok = mc->synthesize_speech(input, std::clamp(max_toks, 10, 2000), temp, tts);
+        busy_.store(false);
+        if (!ok || tts.wav_bytes.empty()) {
+            send_json(fd, 500, "Internal Server Error", "{\"error\":{\"message\":\"TTS synthesis failed\"}}");
+            return;
+        }
+        std::string hdr = "HTTP/1.1 200 OK\r\n"
+                          "Content-Type: audio/wav\r\n"
+                          "Content-Length: " + std::to_string(tts.wav_bytes.size()) + "\r\n"
+                          "X-TTS-Tokens: " + std::to_string(tts.speech_tokens.size()) + "\r\n" +
+                          cors_headers() + "Connection: close\r\n\r\n";
+        send_all(fd, hdr.data(), hdr.size());
+        send_all(fd, (const char*)tts.wav_bytes.data(), tts.wav_bytes.size());
+    }
+
     void handle_client(int fd) {
         int one = 1;
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
@@ -2156,6 +2228,8 @@ class HttpServer {
             handle_chat_completions(fd, body);
         } else if (method == "POST" && (path == "/v1/completions" || path == "/completions")) {
             handle_completions(fd, body);
+        } else if (method == "POST" && (path == "/v1/audio/speech" || path == "/audio/speech")) {
+            handle_audio_speech(fd, body);
         } else if (method == "POST" && path == "/v1/music/generate") {
             handle_music_generate(fd, body);
         } else if (method == "POST" && path == "/v1/music/cancel") {
