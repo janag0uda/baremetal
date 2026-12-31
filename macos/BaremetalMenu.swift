@@ -480,6 +480,9 @@ final class BaremetalViewModel: ObservableObject {
                     } else if mt == "muse_glimmer" || tmt == "muse_glimmer_text" {
                         arch = "muse_glimmer"
                         label = "Muse-Glimmer-1.5-30B"
+                    } else if mt == "minicpmo" || mt == "minicpmo5_5" || tmt == "qwen3_5_moe_text" {
+                        arch = "minicpmo"
+                        label = "MiniCPM-o-5.5"
                     } else {
                         continue
                     }
@@ -589,6 +592,8 @@ final class BaremetalViewModel: ObservableObject {
             } else {
                 args += ["--mtp", "\(dflashBlock)"]
             }
+        } else if selectedArch == "minicpmo" {
+            // Omni 35B-A3B MoE (Text + Vision + Audio + TTS + CausalHiFT)
         } else {
             args += ["--mtp", "\(mtpK)"]
         }
@@ -1472,6 +1477,19 @@ struct BaremetalPopoverView: View {
                                     BMSelectOption(value: 16, label: "B=16"),
                                 ], compact: true)
                                 .frame(width: 82)
+                            }
+                        } else if selectedArch == "minicpmo" {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Omni")
+                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                    .foregroundColor(BMTheme.textMuted)
+                                Text("Vis · Aud · TTS")
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(BMTheme.accent)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3)
+                                    .background(BMTheme.accent.opacity(0.14))
+                                    .cornerRadius(4)
                             }
                         } else if selectedArch == "nemochonk" {
                             VStack(alignment: .leading, spacing: 3) {

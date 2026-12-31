@@ -1455,6 +1455,17 @@ struct LLMDashboardWorkspace: View {
                                         BMSelectOption(value: 16, label: "B=16"),
                                     ])
                                 }
+                            } else if selArch == "minicpmo" {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("Omni Modalities").font(.system(size: 10)).foregroundColor(BMTheme.textMuted)
+                                    Text("Text · Vision · Audio · TTS 24kHz")
+                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(BMTheme.accent)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 5)
+                                        .background(BMTheme.accent.opacity(0.14))
+                                        .cornerRadius(6)
+                                }
                             } else if selArch == "qwen4_moe" {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Toggle("PLE RAM", isOn: $vm.pleRam).controlSize(.small)
@@ -1563,7 +1574,7 @@ struct LLMDashboardWorkspace: View {
                 .cornerRadius(10)
 
                 HStack(spacing: 8) {
-                    TextField("Ask Qwen4 / Flash-Next / NemoChonk / Muse-Glimmer anything...", text: $vm.quickPrompt)
+                    TextField("Ask Qwen4 / Flash-Next / NemoChonk / Muse-Glimmer / MiniCPM-o anything...", text: $vm.quickPrompt)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12.5))
                         .padding(.horizontal, 12)
